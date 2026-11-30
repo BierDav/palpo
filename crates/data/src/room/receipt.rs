@@ -13,6 +13,11 @@ use crate::schema::*;
 
 const RECEIPT_STREAM_LOCK: i64 = 0x50414c52435054;
 
+/// [`lock_receipt_snapshot`] for [`crate::stream_lock::locked_stream_sn`].
+pub fn receipt_snapshot_lock() -> crate::stream_lock::StreamLock {
+    crate::stream_lock::StreamLock::Exclusive(RECEIPT_STREAM_LOCK)
+}
+
 /// Wait for receipt publications immediately before capturing a sync token,
 /// after the other stream locks. Writers acquire summary locks before this fence.
 pub async fn lock_receipt_snapshot(conn: &mut AsyncPgConnection) -> DataResult<()> {

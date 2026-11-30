@@ -58,6 +58,11 @@ async fn lock_profile_stream(conn: &mut AsyncPgConnection) -> horme::Result<()> 
     Ok(())
 }
 
+/// [`lock_profile_stream_shared`] for [`crate::stream_lock::locked_stream_sn`].
+pub fn profile_stream_shared_lock() -> crate::stream_lock::StreamLock {
+    crate::stream_lock::StreamLock::Shared(PROFILE_STREAM_LOCK_ID)
+}
+
 /// Fence profile publication while capturing a multi-stream sync position.
 pub async fn lock_profile_stream_shared(conn: &mut AsyncPgConnection) -> horme::Result<()> {
     diesel::sql_query("SELECT pg_advisory_xact_lock_shared($1)")
@@ -81,25 +86,17 @@ pub async fn curr_sn_after_presence_profile_and_inbox_writes(
     user_id: &UserId,
     device_id: &DeviceId,
 ) -> DataResult<Seqnum> {
-    connect()
-        .transaction::<_, DataError, _>(async |conn| {
-            super::presence::lock_presence_stream_shared(conn).await?;
-            crate::room::typing::lock_typing_stream_shared(conn).await?;
-            // Readers may run together, but an exclusive writer cannot publish a stream
-            // position until its profile row and change row have both committed.
-            lock_profile_stream_shared(conn).await?;
-            super::device::lock_inbox_stream(conn, user_id, device_id).await?;
-            super::key::lock_key_change_snapshot(conn).await?;
-            super::lock_account_data_snapshot(conn, user_id).await?;
-            Ok(
-                diesel::dsl::sql::<diesel::sql_types::BigInt>(
-                    "SELECT last_value FROM occur_sn_seq",
-                )
-                .get_result::<Seqnum>(conn)
-                .await?,
-            )
-        })
-        .await
+    // Readers may run together, but an exclusive profile writer cannot publish a
+    // stream position until its profile row and change row have both committed.
+    let mut locks = vec![
+        super::presence::presence_stream_shared_lock(),
+        crate::room::typing::typing_stream_shared_lock(),
+        profile_stream_shared_lock(),
+    ];
+    locks.extend(super::device::inbox_stream_locks(user_id, device_id));
+    locks.push(super::key::key_change_snapshot_lock());
+    locks.push(super::account_data_snapshot_lock(user_id));
+    crate::stream_lock::locked_stream_sn(&locks).await
 }
 
 #[derive(Identifiable, Queryable, Debug, Clone)]
