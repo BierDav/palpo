@@ -134,3 +134,22 @@ started a URL fragment, and treated the spec's `{}` reply as a failure. Both
 callers now use `resolve_appservice_alias`, which sends `GET` with the alias
 percent-encoded in the path through `appservice::send_request` and accepts
 the alias on HTTP 200.
+
+On 2026-11-30 the production database primary was briefly on another provider,
+about 45 ms from Palpo. Message sends took about 12 s and receipts about 2 s,
+although PostgreSQL itself spent little time executing queries. Palpo issues
+its statements one at a time, so every round trip counted. Two sources of
+round trips were removed:
+
+- The pool used diesel-async's default `RecyclingMethod::Verified`, which sends
+  `SELECT 1` on every checkout; that was about 40% of all statements. The pool
+  now uses `Fast` recycling, which still drops closed or broken connections, and
+  pings only connections that were not checked out for 30 seconds.
+- Every sync pass captured its token in BEGIN, one statement per stream lock,
+  the `occur_sn_seq` read and COMMIT: about a dozen round trips, with the
+  exclusive key-change, inbox, account-data and receipt snapshot locks held for
+  most of them. Writers queued behind those locks. The three capture functions
+  now call `palpo_locked_stream_sn` (migration `2026-11-30-000000`) as one
+  autocommit statement. It takes the same locks in the same order and reads
+  the sequence before its implicit transaction commits, so the locks are held
+  for one round trip.
