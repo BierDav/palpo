@@ -19,6 +19,11 @@ async fn lock_typing_stream(conn: &mut AsyncPgConnection) -> DataResult<()> {
     Ok(())
 }
 
+/// [`lock_typing_stream_shared`] for [`crate::stream_lock::locked_stream_sn`].
+pub fn typing_stream_shared_lock() -> crate::stream_lock::StreamLock {
+    crate::stream_lock::StreamLock::Shared(TYPING_STREAM_LOCK)
+}
+
 /// Hold with the other stream locks while capturing a sync cursor.
 /// Lock order: presence -> typing -> live/sticky or profile -> inbox -> keys.
 pub async fn lock_typing_stream_shared(conn: &mut AsyncPgConnection) -> DataResult<()> {

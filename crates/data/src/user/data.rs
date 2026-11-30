@@ -21,6 +21,13 @@ const ACCOUNT_DATA_STREAM_LOCK_NAMESPACE: i64 = 0x50414c41434354;
 /// live/profile, inbox, keys), and release every lock before reading invite scopes or
 /// account-data payloads. All instances sharing a database must use this fence; an old
 /// writer does not participate and must be stopped during a coordinated upgrade.
+pub fn account_data_snapshot_lock(user_id: &UserId) -> crate::stream_lock::StreamLock {
+    crate::stream_lock::StreamLock::ExclusiveHashed {
+        scope: user_id.as_str().to_owned(),
+        namespace: ACCOUNT_DATA_STREAM_LOCK_NAMESPACE,
+    }
+}
+
 pub async fn lock_account_data_snapshot(
     conn: &mut AsyncPgConnection,
     user_id: &UserId,
