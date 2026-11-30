@@ -138,18 +138,20 @@ the alias on HTTP 200.
 On 2026-11-30 the production database primary was briefly on another provider,
 about 45 ms from Palpo. Message sends took about 12 s and receipts about 2 s,
 although PostgreSQL itself spent little time executing queries. Palpo issues
-its statements one at a time, so every round trip counted. Two sources of
-round trips were removed:
+its statements one at a time, so every round trip counted.
 
-- The pool used diesel-async's default `RecyclingMethod::Verified`, which sends
-  `SELECT 1` on every checkout; that was about 40% of all statements. The pool
-  now uses `Fast` recycling, which still drops closed or broken connections, and
-  pings only connections that were not checked out for 30 seconds.
-- Every sync pass captured its token in BEGIN, one statement per stream lock,
-  the `occur_sn_seq` read and COMMIT: about a dozen round trips, with the
-  exclusive key-change, inbox, account-data and receipt snapshot locks held for
-  most of them. Writers queued behind those locks. The three capture functions
-  now call `palpo_locked_stream_sn` (migration `2026-11-30-000000`) as one
-  autocommit statement. It takes the same locks in the same order and reads
-  the sequence before its implicit transaction commits, so the locks are held
-  for one round trip.
+Every sync pass captured its token in BEGIN, one statement per stream lock, the
+`occur_sn_seq` read and COMMIT: about a dozen round trips, with the exclusive
+key-change, inbox, account-data and receipt snapshot locks held for most of
+them. Writers queued behind those locks. The three capture functions now call
+`palpo_locked_stream_sn` (migration `2026-11-30-000000`) as one autocommit
+statement. It takes the same locks in the same order and reads the sequence
+before its implicit transaction commits, so the locks are held for one round
+trip.
+
+The pool keeps diesel-async's `RecyclingMethod::Verified`, although its
+`SELECT 1` on every checkout was about 40% of production statements. `Fast`
+recycling was tried: a backend that PostgreSQL has just terminated still looks
+open until the connection task has polled the closed socket, so the next query
+could get it and fail. `observability_tests` reproduces this, and no check
+short of a round trip makes it deterministic.

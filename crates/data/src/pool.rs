@@ -1,14 +1,12 @@
 use std::time::Duration;
 
 use deadpool::Runtime;
-use deadpool::managed::{Hook, HookError, Status, Timeouts};
+use deadpool::managed::{Status, Timeouts};
 use diesel::ConnectionError;
 use diesel_async::pooled_connection::deadpool::{
     BuildError, Object, Pool, PoolError as DeadpoolError,
 };
-use diesel_async::pooled_connection::{
-    AsyncDieselConnectionManager, ManagerConfig, PoolError as ManagerError, RecyclingMethod,
-};
+use diesel_async::pooled_connection::{AsyncDieselConnectionManager, ManagerConfig};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use futures_util::FutureExt;
 use thiserror::Error;
@@ -17,12 +15,6 @@ use super::{DbConfig, connection_url};
 
 pub type PgPool = Pool<AsyncPgConnection>;
 pub type PgPooledConnection = Object<AsyncPgConnection>;
-
-/// A pooled connection unused for this long is pinged before it is handed out.
-/// Busier connections skip the ping: `RecyclingMethod::Verified` sent a
-/// `SELECT 1` on every checkout, a full extra round trip in front of every
-/// query and transaction (about 40% of all statements in production).
-const VERIFY_IDLE_AFTER: Duration = Duration::from_secs(30);
 
 /// An inexpensive query provider. Holding it never reserves a pool connection.
 #[derive(Clone, Debug)]
@@ -220,10 +212,6 @@ impl DieselPool {
         let statement_timeout = config.statement_timeout.min(3_600_000);
 
         let mut manager_config = ManagerConfig::default();
-        // Recycling still drops connections whose socket is closed or whose
-        // transaction state is broken; `verify_idle_connection` pings the rest
-        // only after `VERIFY_IDLE_AFTER`.
-        manager_config.recycling_method = RecyclingMethod::Fast;
         manager_config.custom_setup = Box::new(move |url: &str| {
             let url = url.to_owned();
             async move {
@@ -246,15 +234,6 @@ impl DieselPool {
         let inner = Pool::builder(manager)
             .max_size(max_size)
             .runtime(Runtime::Tokio1)
-            .pre_recycle(Hook::async_fn(move |conn, metrics| {
-                let idle = metrics.last_used();
-                Box::pin(async move {
-                    if idle < VERIFY_IDLE_AFTER {
-                        return Ok(());
-                    }
-                    verify_idle_connection(conn, timeout).await
-                })
-            }))
             .timeouts(Timeouts {
                 wait: Some(timeout),
                 create: Some(timeout),
@@ -284,26 +263,6 @@ impl DieselPool {
 
     pub fn status(&self) -> Status {
         self.inner.status()
-    }
-}
-
-/// Ping a connection that sat idle. On failure deadpool discards it and tries
-/// the next idle connection or opens a new one.
-async fn verify_idle_connection(
-    conn: &mut AsyncPgConnection,
-    timeout: Duration,
-) -> Result<(), HookError<ManagerError>> {
-    let ping = diesel_async::RunQueryDsl::execute(diesel::sql_query("SELECT 1"), conn);
-    // A zero `connection_timeout` means no limit, as for deadpool's timeouts.
-    let result = if timeout.is_zero() {
-        Some(ping.await)
-    } else {
-        tokio::time::timeout(timeout, ping).await.ok()
-    };
-    match result {
-        Some(Ok(_)) => Ok(()),
-        Some(Err(error)) => Err(HookError::Backend(ManagerError::QueryError(error))),
-        None => Err(HookError::message("idle connection check timed out")),
     }
 }
 
