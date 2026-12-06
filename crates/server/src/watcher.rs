@@ -849,14 +849,32 @@ mod shutdown_and_index_review_tests {
             )
             .await;
         });
-        let refreshed_sync = authed_json(
-            TestClient::get("http://localhost/_matrix/client/v3/sync")
-                .query("since", &key_since)
-                .query("timeout", "150")
-                .add_header("Authorization", "Bearer alice", true),
-            &service,
-        )
-        .await;
+        // The fork's watcher wakes the long poll on the first local write (patch
+        // sync-wakeups), so the claims and the key upload can arrive over
+        // consecutive responses. Follow the stream until bob's writes are done:
+        // OTK and fallback counts are state (the latest response counts), device
+        // list changes accumulate.
+        let mut since = key_since.clone();
+        let mut changed_users = Vec::new();
+        let mut refreshed_sync = json!(null);
+        for _ in 0..20 {
+            let finished = claim_during_poll.is_finished();
+            refreshed_sync = authed_json(
+                TestClient::get("http://localhost/_matrix/client/v3/sync")
+                    .query("since", &since)
+                    .query("timeout", "150")
+                    .add_header("Authorization", "Bearer alice", true),
+                &service,
+            )
+            .await;
+            if let Some(changed) = refreshed_sync["device_lists"]["changed"].as_array() {
+                changed_users.extend(changed.iter().cloned());
+            }
+            since = refreshed_sync["next_batch"].as_str().unwrap().to_owned();
+            if finished {
+                break;
+            }
+        }
         claim_during_poll.await.unwrap();
         assert!(
             refreshed_sync["device_one_time_keys_count"]
@@ -870,10 +888,8 @@ mod shutdown_and_index_review_tests {
             "claimed fallback key during long-poll must refresh sync response: {refreshed_sync}"
         );
         assert!(
-            refreshed_sync["device_lists"]["changed"]
-                .as_array()
-                .is_some_and(|arr| arr.iter().any(|u| u == "@bob:pr4.example")),
-            "peer device key change during long-poll must refresh sync response: {refreshed_sync}"
+            changed_users.iter().any(|u| u == "@bob:pr4.example"),
+            "peer device key change during long-poll must refresh sync response: {changed_users:?}"
         );
 
         // 4c. Verify events arriving in a world-readable peeked room (where alice is NOT a
