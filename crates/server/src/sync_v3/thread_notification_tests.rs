@@ -205,13 +205,16 @@ async fn thread_counts() {
     room::push_action::upsert_push_action(&room, &second, &sender, true, false)
         .await
         .unwrap();
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        crate::watcher::watch_from(&sender, "D".into(), false, None, baseline),
-    )
-    .await
-    .expect("a late count change must wake the long poll")
-    .unwrap();
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            crate::watcher::watch_from(&sender, "D".into(), false, None, baseline),
+        )
+        .await
+        .expect("a late count change must wake the long poll")
+        .unwrap(),
+        "the late count change must be reported as an update"
+    );
     let delivered = sync_delivers(&sender, &room, &quiet, &mut args).await;
     assert_eq!(thread_count(&delivered, root.as_str()), 2);
     assert!(

@@ -40,6 +40,8 @@ mod profiles;
 mod resource_review_tests;
 #[cfg(feature = "unstable-msc4480")]
 mod sticky;
+#[cfg(test)]
+mod typing_batch_review_tests;
 
 /// Apply a sliding-sync list's filter pipeline to the candidate room sets.
 ///
@@ -1022,12 +1024,19 @@ async fn sync_events_at_position(
         crate::user::get_push_rules(sender_id).await?;
     }
 
-    #[cfg(all(feature = "unstable-msc4262", not(feature = "unstable-msc4480")))]
+    #[cfg(all(
+        feature = "unstable-msc4262",
+        not(any(feature = "unstable-msc4480", feature = "unstable-msc4360"))
+    ))]
     let curr_sn =
         data::user::curr_sn_after_presence_profile_and_inbox_writes(sender_id, device_id).await?;
-    #[cfg(not(any(feature = "unstable-msc4262", feature = "unstable-msc4480")))]
+    #[cfg(not(any(
+        feature = "unstable-msc4262",
+        feature = "unstable-msc4480",
+        feature = "unstable-msc4360"
+    )))]
     let curr_sn = data::user::curr_sn_after_presence_writes(Some((sender_id, device_id))).await?;
-    #[cfg(feature = "unstable-msc4480")]
+    #[cfg(any(feature = "unstable-msc4480", feature = "unstable-msc4360"))]
     let curr_sn = crate::event::sticky::curr_sn_after_sync_writes(sender_id, device_id).await?;
     crate::seqnum_reach(curr_sn).await;
 
@@ -1209,6 +1218,8 @@ async fn sync_events_at_position(
         lists: BTreeMap::new(),
         rooms: BTreeMap::new(),
         extensions: Extensions {
+            #[cfg(feature = "unstable-msc4360")]
+            threads: Default::default(),
             #[cfg(feature = "unstable-msc4480")]
             sticky_events: Default::default(),
             account_data: collect_account_data(sync_info).await?,
@@ -1376,6 +1387,18 @@ async fn sync_events_at_position(
     .await?;
     #[cfg(feature = "unstable-msc4480")]
     sticky::record(sync_info, sticky_offer, &mut res_body).await?;
+    #[cfg(feature = "unstable-msc4360")]
+    {
+        res_body.extensions.threads = crate::room::thread::updates::for_sync(
+            sender_id,
+            device_id,
+            since_sn,
+            next_batch,
+            &req_body.extensions.threads,
+            &res_body.rooms,
+        )
+        .await?;
+    }
     Ok(res_body)
 }
 
@@ -2254,29 +2277,28 @@ where
         return Ok(Typing::default());
     }
 
-    let typing_rooms = &req_body.extensions.typing.rooms;
+    let room_filter: Option<HashSet<&RoomId>> = req_body
+        .extensions
+        .typing
+        .rooms
+        .as_ref()
+        .filter(|rooms| !rooms.is_empty())
+        .map(|rooms| rooms.iter().map(AsRef::as_ref).collect());
+
+    let candidate_rooms: Vec<&RoomId> = match &room_filter {
+        Some(allowed) => rooms.filter(|room_id| allowed.contains(room_id)).collect(),
+        None => rooms.collect(),
+    };
 
     let mut typing = Typing::new();
-    for room_id in rooms {
-        // Filter by rooms config if specified
-        if let Some(room_filter) = typing_rooms
-            && !room_filter.is_empty()
-            && !room_filter.contains(&room_id.to_owned())
-        {
-            continue;
-        }
-
-        // A room whose typing changed since this connection's position is
-        // sent even when nobody is typing any more: the empty list is what
-        // clears a client's indicator (as /v3 sync does). Omitting it left
-        // "is typing" on screen forever after a stop.
-        let changed = since_sn > 0 && room::typing::last_typing_update(room_id).await? >= since_sn;
-        let typing_event = room::typing::all_typings(room_id).await?;
-        if changed || !typing_event.content.user_ids.is_empty() {
-            typing.rooms.insert(room_id.to_owned(), typing_event);
-        }
+    if candidate_rooms.is_empty() {
+        return Ok(typing);
     }
 
+    // A room whose typing changed since this connection's position is sent
+    // even when nobody is typing any more: the empty list clears a client's
+    // indicator without issuing per-room queries or read-path deletes.
+    typing.rooms = room::typing::typings_for_sync(&candidate_rooms, since_sn).await?;
     Ok(typing)
 }
 
