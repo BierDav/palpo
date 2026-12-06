@@ -21,6 +21,24 @@ MSC references in the inventory identify the proposal, but this repository does
 not pin each proposal's draft revision. Resolving that revision and validating
 full behavior remain separate work.
 
+Two independent Cargo features affect push notifications. With
+`compat-push-unicode-word-boundaries`, message-body patterns use Unicode word
+characters for languages such as French and Greek. The default uses Matrix's
+ASCII word boundaries. With `unstable-msc4563`, direct-message notifications
+use the recipient's global `m.direct` list for both encrypted and plaintext
+messages, regardless of room size. Switching this feature carries the user's
+enabled flag and actions between the corresponding default rules. [MSC4563](https://github.com/matrix-org/matrix-spec-proposals/pull/4563)
+
+## Simplified sliding sync v4
+
+Building the server with `sync-v4` enables authenticated `POST /_matrix/client/v4/sync`.
+This implements the core list, subscription, state and timeline request. Each request
+supplies its complete configuration. Connection positions are scoped to the device
+and connection ID; expiry, restart or a request sent to a different server process
+can yield `M_UNKNOWN_POS`. The client can start a new connection in that case.
+This route currently rejects enabled extensions. The stable discovery flag remains
+pending the extension contracts tracked in [#651](https://github.com/palpo-im/palpo/issues/651).
+
 ## Identity and third-party contracts
 
 | Surface | Revision and policy | HTTP regression and limit |
@@ -54,7 +72,7 @@ provider-specific field semantics still need separate coverage.
 | `m.profile_fields` | [v1.16 capability](https://spec.matrix.org/v1.16/client-server-api/#mprofile_fields-capability), explicitly emitted by older-baseline servers; enabled. | Core wire tests and selected profile HTTP tests; no v1.16-wide compatibility claim. |
 | `m.account_moderation` | Existing implementation extension; per-user administrator policy; default values may be omitted. | `oauth_admin_tests` exercises selected admin discovery and authorization cases. |
 | `org.continuwuity.msc4540.admin` | MSC4540 draft; compiled only with `unstable-msc4540`; allowed scopes depend on provisioned administrator policy. | `oauth_admin_tests`; see [OAuth administration](oauth-admin-scopes.md). It adds no `/versions` flag. |
-| `org.matrix.msc4140.delayed_events` | MSC4140 draft; emitted when `delayed_events.enable`, with configured limits. | Delayed-event suites; this PR only checks disabled `/versions` discovery. |
+| `m.delayed_events`, `org.matrix.msc4140.delayed_events` | When enabled, both names report the configured maximum delay and pending event count per user. | Delayed-event HTTP and disabled capability tests. |
 | `m.forget_forced_upon_leave` | Core default is omitted by serialization. | No new discovery/forgetting contract is asserted here. |
 
 ## `/versions` feature inventory
@@ -87,7 +105,7 @@ HTTP test checks presence/absence of a flag, not the entire proposal's behavior.
 | `org.matrix.msc4380.stable` | [MSC4380](https://github.com/matrix-org/matrix-spec-proposals/pull/4380); implemented revision unpinned | all builds; emitted true independently of runtime policy | No claim-specific HTTP evidence established by this document; pure advertisement/router tests are not behavioral conformance. |
 | `net.zemos.msc4383` | [MSC4383](https://github.com/matrix-org/matrix-spec-proposals/pull/4383); implemented revision unpinned | all builds; emitted true independently of runtime policy | No claim-specific HTTP evidence established by this document; pure advertisement/router tests are not behavioral conformance. |
 | `uk.timedout.msc4494` | [MSC4494](https://github.com/matrix-org/matrix-spec-proposals/pull/4494); implemented revision unpinned | `unstable-msc4494` | new contract: advertisement gate only; `invite-blocking.md` describes narrower evidence |
-| `org.matrix.msc4140` | [MSC4140](https://github.com/matrix-org/matrix-spec-proposals/pull/4140); implemented revision unpinned | all builds; `delayed_events.enable=true` | `delayed_event` / delayed-publication HTTP suites; new contract checks disabled advertisement only |
+| `org.matrix.msc4140`, `org.matrix.msc4140.stable` | [MSC4140](https://github.com/matrix-org/matrix-spec-proposals/pull/4140) | All builds with `delayed_events.enable=true` | Delayed-event HTTP tests and enabled/disabled discovery tests |
 | `org.continuwuity.msc4484.unstable` | [MSC4484](https://github.com/matrix-org/matrix-spec-proposals/pull/4484); implemented revision unpinned | `unstable-msc4484` | new contract: advertisement gate only; `oauth_admin_tests` covers selected scope routes |
 | `org.continuwuity.presence_v2.msc4495` | [MSC4495](https://github.com/matrix-org/matrix-spec-proposals/pull/4495); implemented revision unpinned | `unstable-msc4495` | new contract: advertisement gate only; presence suites cover selected recipient transitions |
 | `org.continuwuity.presence_v2.msc4532` | [MSC4532](https://github.com/matrix-org/matrix-spec-proposals/pull/4532); implemented revision unpinned | `unstable-msc4532` (implies MSC4495) | new contract: advertisement gate only; `revised-presence.md` describes narrower evidence |
@@ -119,6 +137,20 @@ execution results. Remaining validation includes independent MSC revision pinnin
 feature combinations beyond default/all, client/peer interoperability, and Spaces
 or membership topology × permission × room-version combinations. Historical test
 counts or passing advertisement tests must not be used as a substitute for that work.
+
+## Cross-room thread updates
+
+The `unstable-msc4360` server feature exposes the authenticated backward
+pagination endpoint `GET /_matrix/client/unstable/io.element.msc4360/thread_updates`.
+Pass `dir=b`, reuse `next_batch` as `from`, and keep the original `to`
+bound. Continuations retain the original publication window and are bound to
+the user and device. Room membership and event visibility are checked again
+on each request. The database records activity even when the endpoint is
+disabled. On the MSC4186 unstable sync route, request
+`io.element.msc4360.threads` per request. With `include_roots=false`,
+the server omits threads whose updates all appear in the returned timelines.
+With `include_roots=true`, it includes a root and a reader-specific reply
+aggregation. A limited response can be continued through the pagination endpoint.
 
 ## MatrixRTC transport discovery
 

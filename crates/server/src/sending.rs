@@ -185,59 +185,264 @@ pub fn default_client() -> reqwest::Client {
         .clone()
 }
 
+fn parse_denied_cidrs(config: &ServerConfig) -> AppResult<Arc<[ipaddress::IPAddress]>> {
+    crate::config::parse_cidr_range_denylist(&config.ip_range_denylist)
+        .map(Into::into)
+        .map_err(|e| AppError::internal(format!("invalid CIDR range in config: {e}")))
+}
+
 /// A transport for destinations influenced by untrusted remote servers.
 /// Proxies cannot enforce this resolver's destination policy, so these requests
 /// connect directly and validate both DNS answers and redirect IP literals.
+fn restricted_client_builder_with_denied(
+    config: &ServerConfig,
+    max_redirects: usize,
+    use_scoped_srv: bool,
+    denied: Arc<[ipaddress::IPAddress]>,
+) -> AppResult<reqwest::ClientBuilder> {
+    crate::config::validate_restricted_outbound_proxy(config.proxy.as_ref())?;
+    let (dns_resolver, redirect_policy) = if use_scoped_srv {
+        // Redirects on `federation_srv_client` are stepped explicitly in
+        // `execute_federation_request_with` so same-authority method/body/header mutations are
+        // preserved accurately and authority-changing hops are handed off to `federation_client`
+        // without touching `federation_srv_client`'s socket pool.
+        (
+            Arc::new(resolver::Resolver::new_scoped_srv_with_denied_cidrs(denied)),
+            reqwest::redirect::Policy::none(),
+        )
+    } else {
+        (
+            Arc::new(resolver::Resolver::new_with_denied_cidrs(
+                Arc::new(RwLock::new(TlsNameMap::new())),
+                denied.clone(),
+            )),
+            crate::utils::url_guard::safe_redirect_policy_with(max_redirects, denied),
+        )
+    };
+    Ok(reqwest_client_builder(config)?
+        .no_proxy()
+        .redirect(redirect_policy)
+        .dns_resolver(dns_resolver))
+}
+
 fn restricted_client_builder(
     config: &ServerConfig,
     max_redirects: usize,
+    use_scoped_srv: bool,
 ) -> AppResult<reqwest::ClientBuilder> {
-    crate::config::validate_restricted_outbound_proxy(config.proxy.as_ref())?;
-    let tls_name_override = Arc::new(RwLock::new(TlsNameMap::new()));
-    Ok(reqwest_client_builder(config)?
-        .no_proxy()
-        .redirect(crate::utils::url_guard::safe_redirect_policy(max_redirects))
-        .dns_resolver(Arc::new(resolver::Resolver::new_with_cidr_denylist(
-            tls_name_override,
-        ))))
+    let denied = parse_denied_cidrs(config)?;
+    restricted_client_builder_with_denied(config, max_redirects, use_scoped_srv, denied)
+}
+
+#[derive(Clone)]
+pub(crate) struct FederationSrvClient {
+    client: ClientWithMiddleware,
+    denied_cidrs: Arc<[ipaddress::IPAddress]>,
+}
+
+fn build_federation_client_inner(
+    conf: &ServerConfig,
+    use_scoped_srv: bool,
+    denied: Arc<[ipaddress::IPAddress]>,
+) -> ClientWithMiddleware {
+    let retry_policy = ExponentialBackoff::builder()
+        .retry_bounds(
+            Duration::from_secs(5),
+            Duration::from_millis(conf.http_client.federation_timeout),
+        )
+        .build_with_max_retries(conf.http_client.federation_retries);
+
+    let client = restricted_client_builder_with_denied(conf, 10, use_scoped_srv, denied)
+        .expect("build reqwest client failed")
+        .timeout(Duration::from_secs(2 * 60))
+        .build()
+        .expect("build reqwest client failed");
+    ClientBuilder::new(client)
+        .with(RetryTransientMiddleware::new_with_policy(retry_policy))
+        .build()
+}
+
+pub(crate) fn build_federation_client(conf: &ServerConfig) -> ClientWithMiddleware {
+    let denied = parse_denied_cidrs(conf).expect("invalid CIDR range in config");
+    build_federation_client_inner(conf, false, denied)
+}
+
+pub(crate) fn build_federation_srv_client(conf: &ServerConfig) -> FederationSrvClient {
+    let denied = parse_denied_cidrs(conf).expect("invalid CIDR range in config");
+    FederationSrvClient {
+        client: build_federation_client_inner(conf, true, denied.clone()),
+        denied_cidrs: denied,
+    }
+}
+
+pub(crate) fn build_well_known_client(conf: &ServerConfig) -> reqwest::Client {
+    restricted_client_builder(conf, 10, false)
+        .expect("failed to configure discovery client")
+        .build()
+        .expect("failed to build discovery client")
 }
 
 /// Federation discovery must have the same destination boundaries as federation traffic.
 pub fn well_known_client() -> reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT
-        .get_or_init(|| {
-            restricted_client_builder(crate::config::get(), 10)
-                .expect("failed to configure discovery client")
-                .build()
-                .expect("failed to build discovery client")
-        })
+        .get_or_init(|| build_well_known_client(crate::config::get()))
         .clone()
 }
 
-/// Returns a client used for resolving .well-knowns
+/// Returns a client used for non-SRV federation requests.
 pub fn federation_client() -> ClientWithMiddleware {
     static FEDERATION_CLIENT: OnceLock<ClientWithMiddleware> = OnceLock::new();
     FEDERATION_CLIENT
-        .get_or_init(|| {
-            let conf = crate::config::get();
-            let retry_policy = ExponentialBackoff::builder()
-                .retry_bounds(
-                    Duration::from_secs(5),
-                    Duration::from_millis(conf.http_client.federation_timeout),
-                )
-                .build_with_max_retries(conf.http_client.federation_retries);
-
-            let client = restricted_client_builder(conf, 10)
-                .expect("build reqwest client failed")
-                .timeout(Duration::from_secs(2 * 60))
-                .build()
-                .expect("build reqwest client failed");
-            ClientBuilder::new(client)
-                .with(RetryTransientMiddleware::new_with_policy(retry_policy))
-                .build()
-        })
+        .get_or_init(|| build_federation_client(crate::config::get()))
         .clone()
+}
+
+pub(crate) fn federation_srv_client() -> FederationSrvClient {
+    static FEDERATION_SRV_CLIENT: OnceLock<FederationSrvClient> = OnceLock::new();
+    FEDERATION_SRV_CLIENT
+        .get_or_init(|| build_federation_srv_client(crate::config::get()))
+        .clone()
+}
+
+const MAX_FEDERATION_REDIRECTS: usize = 10;
+
+enum FederationRedirectAdvance {
+    NotRedirect,
+    SameAuthority(reqwest::Request),
+    CrossAuthority(reqwest::Request),
+}
+
+fn advance_federation_redirect_request(
+    mut next_req: reqwest::Request,
+    response: &reqwest::Response,
+    hops_used: usize,
+    denied_cidrs: &[ipaddress::IPAddress],
+) -> FederationRedirectAdvance {
+    let status = response.status();
+    if !matches!(
+        status,
+        reqwest::StatusCode::MOVED_PERMANENTLY
+            | reqwest::StatusCode::FOUND
+            | reqwest::StatusCode::SEE_OTHER
+            | reqwest::StatusCode::TEMPORARY_REDIRECT
+            | reqwest::StatusCode::PERMANENT_REDIRECT
+    ) {
+        return FederationRedirectAdvance::NotRedirect;
+    }
+    let Some(loc_str) = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|h| h.to_str().ok())
+    else {
+        return FederationRedirectAdvance::NotRedirect;
+    };
+    let Ok(next_url) = response.url().join(loc_str) else {
+        return FederationRedirectAdvance::NotRedirect;
+    };
+    if !crate::utils::url_guard::redirect_destination_allowed(
+        &next_url,
+        hops_used + 1,
+        MAX_FEDERATION_REDIRECTS,
+        denied_cidrs,
+    ) {
+        return FederationRedirectAdvance::NotRedirect;
+    }
+
+    let same_authority = crate::utils::url_guard::same_url_authority(response.url(), &next_url);
+    let switch_to_get = (status == reqwest::StatusCode::SEE_OTHER
+        && next_req.method() != reqwest::Method::HEAD)
+        || (matches!(
+            status,
+            reqwest::StatusCode::MOVED_PERMANENTLY | reqwest::StatusCode::FOUND
+        ) && next_req.method() == reqwest::Method::POST);
+    if switch_to_get {
+        *next_req.method_mut() = reqwest::Method::GET;
+        *next_req.body_mut() = None;
+        for header in [
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::CONTENT_LENGTH,
+            reqwest::header::CONTENT_ENCODING,
+            reqwest::header::TRANSFER_ENCODING,
+        ] {
+            next_req.headers_mut().remove(header);
+        }
+    }
+
+    next_req.headers_mut().remove(reqwest::header::HOST);
+    if !same_authority {
+        for sensitive in [
+            reqwest::header::AUTHORIZATION,
+            reqwest::header::COOKIE,
+            reqwest::header::PROXY_AUTHORIZATION,
+        ] {
+            next_req.headers_mut().remove(sensitive);
+        }
+    }
+    *next_req.url_mut() = next_url;
+    if same_authority {
+        FederationRedirectAdvance::SameAuthority(next_req)
+    } else {
+        FederationRedirectAdvance::CrossAuthority(next_req)
+    }
+}
+
+pub(crate) async fn execute_federation_request_with(
+    destination: &ServerName,
+    mut request: reqwest::Request,
+    standard_client: &ClientWithMiddleware,
+    srv_client: &FederationSrvClient,
+) -> reqwest_middleware::Result<reqwest::Response> {
+    if let Some(srv) = crate::srv_override_for_federation_request(destination, request.url()) {
+        let mut hops_used = 0_usize;
+        loop {
+            let effective_seed = request.try_clone();
+            let response = resolver::with_scoped_srv_override(
+                srv.host.clone(),
+                srv.port,
+                srv.ips.clone(),
+                srv_client.client.execute(request),
+            )
+            .await?;
+            let Some(seed) = effective_seed else {
+                return Ok(response);
+            };
+            match advance_federation_redirect_request(
+                seed,
+                &response,
+                hops_used,
+                &srv_client.denied_cidrs,
+            ) {
+                FederationRedirectAdvance::NotRedirect => return Ok(response),
+                FederationRedirectAdvance::SameAuthority(next_req) => {
+                    hops_used += 1;
+                    request = next_req;
+                }
+                FederationRedirectAdvance::CrossAuthority(handoff_req) => {
+                    return standard_client.execute(handoff_req).await;
+                }
+            }
+        }
+    } else {
+        standard_client.execute(request).await
+    }
+}
+
+pub(crate) async fn execute_federation_request(
+    destination: &ServerName,
+    request: reqwest::Request,
+) -> reqwest_middleware::Result<reqwest::Response> {
+    let standard = federation_client();
+    let srv = federation_srv_client();
+    execute_federation_request_with(destination, request, &standard, &srv).await
+}
+
+pub(crate) fn build_push_gateway_client(conf: &ServerConfig) -> reqwest::Client {
+    restricted_client_builder(conf, 2, false)
+        .expect("failed to configure push gateway client")
+        .timeout(Duration::from_secs(60))
+        .build()
+        .expect("failed to build push gateway client")
 }
 
 /// Returns a client for outbound HTTP requests targeted by user-supplied
@@ -250,14 +455,7 @@ pub fn federation_client() -> ClientWithMiddleware {
 pub fn push_gateway_client() -> reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT
-        .get_or_init(|| {
-            let conf = crate::config::get();
-            restricted_client_builder(conf, 2)
-                .expect("failed to configure push gateway client")
-                .timeout(Duration::from_secs(60))
-                .build()
-                .expect("failed to build push gateway client")
-        })
+        .get_or_init(|| build_push_gateway_client(crate::config::get()))
         .clone()
 }
 
@@ -576,9 +774,10 @@ async fn integration_pdu(event_id: &EventId) -> AppResult<Option<crate::SnPduEve
 pub(crate) async fn send_events(
     kind: OutgoingKind,
     events: Vec<SendingEventType>,
-) -> Result<OutgoingKind, (OutgoingKind, AppError)> {
+    batch_id: i64,
+) -> Result<Vec<OwnedEventId>, (OutgoingKind, AppError)> {
     let attempt = crate::observability::SendAttempt::start(&kind);
-    let result = send_events_inner(kind, events).await;
+    let result = send_events_inner(kind, events, batch_id).await;
     attempt.finish(result.as_ref().err().map(|(_, error)| error));
     result
 }
@@ -586,7 +785,8 @@ pub(crate) async fn send_events(
 async fn send_events_inner(
     kind: OutgoingKind,
     events: Vec<SendingEventType>,
-) -> Result<OutgoingKind, (OutgoingKind, AppError)> {
+    batch_id: i64,
+) -> Result<Vec<OwnedEventId>, (OutgoingKind, AppError)> {
     match &kind {
         OutgoingKind::Appservice(id) => {
             let mut pdu_jsons = Vec::new();
@@ -639,7 +839,7 @@ async fn send_events_inner(
             }
 
             if pdu_jsons.is_empty() && ephemeral.is_empty() {
-                return Ok(kind);
+                return Ok(Vec::new());
             }
             let max_request = crate::sending::max_request();
             let permit = crate::observability::acquire_outbound_permit(&max_request).await;
@@ -680,7 +880,7 @@ async fn send_events_inner(
                 .map_err(|e| (kind.clone(), e))
                 .and_then(|response| {
                     if response.status() == reqwest::StatusCode::OK {
-                        Ok(kind.clone())
+                        Ok(Vec::new())
                     } else {
                         // Keep the durable transaction queued on a refused or
                         // unavailable appservice; receiving HTTP is not an ACK.
@@ -770,7 +970,7 @@ async fn send_events_inner(
 
                 drop(permit);
             }
-            Ok(OutgoingKind::Push(user_id.clone(), pushkey.clone()))
+            Ok(Vec::new())
         }
         OutgoingKind::Normal(server) => {
             let mut edu_jsons = Vec::new();
@@ -797,17 +997,20 @@ async fn send_events_inner(
                 }
             }
 
-            let txn_id = &*general_purpose::URL_SAFE_NO_PAD.encode(utils::hash_keys(
+            let payload_hash = general_purpose::URL_SAFE_NO_PAD.encode(utils::hash_keys(
                 events.iter().filter_map(|e| match e {
                     SendingEventType::Edu(b) => Some(&**b),
                     SendingEventType::Pdu(b) => Some(b.as_bytes()),
                     SendingEventType::Flush => None,
                 }),
             ));
+            // A per-event retry has a new queue row; replaying an unacknowledged
+            // transport attempt keeps its transaction identity.
+            let txn_id = format!("{batch_id}-{payload_hash}");
 
             let request = send_message_request(
                 &server.origin().await,
-                txn_id,
+                &txn_id,
                 SendMessageReqBody {
                     origin: config::get().server_name.to_owned(),
                     pdus: pdu_jsons,
@@ -822,17 +1025,28 @@ async fn send_events_inner(
                 .map_err(|e| (kind.clone(), e))?
                 .json::<SendMessageResBody>()
                 .await
-                .map(|response| {
-                    for pdu in response.pdus {
-                        if pdu.1.is_err() {
-                            warn!("failed to send to {}: {:?}", server, pdu);
-                        }
-                    }
-                    kind.clone()
-                })
+                .map(|response| rejected_pdus(server, pdu_ids, response))
                 .map_err(|e| (kind, e.into()))
         }
     }
+}
+
+/// A successful HTTP response may still explicitly reject individual room events.
+fn rejected_pdus(
+    server: &ServerName,
+    sent: Vec<OwnedEventId>,
+    response: SendMessageResBody,
+) -> Vec<OwnedEventId> {
+    sent.into_iter()
+        .filter(|id| {
+            if let Some(Err(reason)) = response.pdus.get(id) {
+                warn!(%server, event_id = %id, %reason, "peer rejected outgoing PDU");
+                true
+            } else {
+                false
+            }
+        })
+        .collect()
 }
 
 #[tracing::instrument(skip(request))]
@@ -882,47 +1096,6 @@ where
     // drop(permit);
 
     Ok(response.json().await?)
-}
-
-async fn delete_active_requests_with_connection(
-    conn: &mut diesel_async::AsyncPgConnection,
-    outgoing_kind: &OutgoingKind,
-) -> AppResult<()> {
-    match outgoing_kind {
-        OutgoingKind::Appservice(appservice_id) => {
-            diesel::delete(
-                outgoing_requests::table
-                    .filter(outgoing_requests::kind.eq(outgoing_kind.name()))
-                    .filter(outgoing_requests::state.eq("pending"))
-                    .filter(outgoing_requests::appservice_id.eq(appservice_id)),
-            )
-            .execute(conn)
-            .await?;
-        }
-        OutgoingKind::Normal(server_id) => {
-            diesel::delete(
-                outgoing_requests::table
-                    .filter(outgoing_requests::kind.eq(outgoing_kind.name()))
-                    .filter(outgoing_requests::state.eq("pending"))
-                    .filter(outgoing_requests::server_id.eq(server_id.as_str())),
-            )
-            .execute(conn)
-            .await?;
-        }
-        OutgoingKind::Push(user_id, pushkey) => {
-            diesel::delete(
-                outgoing_requests::table
-                    .filter(outgoing_requests::kind.eq(outgoing_kind.name()))
-                    .filter(outgoing_requests::state.eq("pending"))
-                    .filter(outgoing_requests::user_id.eq(user_id.as_str()))
-                    .filter(outgoing_requests::pushkey.eq(pushkey)),
-            )
-            .execute(conn)
-            .await?;
-        }
-    }
-
-    Ok(())
 }
 
 async fn delete_all_requests_for(outgoing_kind: &OutgoingKind) -> AppResult<()> {
@@ -1052,6 +1225,7 @@ async fn active_requests_for(
     }
 
     let list = query
+        .order_by(outgoing_requests::id.asc())
         .load::<DbOutgoingRequest>(&mut crate::data::db())
         .await?
         .into_iter()
@@ -1119,6 +1293,11 @@ async fn queued_requests(
         .filter(outgoing_requests::kind.eq(outgoing_kind.name()))
         // Exclude already active requests (state="pending" means being processed)
         .filter(outgoing_requests::state.ne("pending"))
+        .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(
+            "(state <> 'pdu_retry' OR last_failed_at IS NULL OR last_failed_at + \
+             LEAST(86400000::bigint, 30000::bigint * LEAST(retry_count, 54) * LEAST(retry_count, 54)) \
+             <= (extract(epoch from clock_timestamp()) * 1000)::bigint)",
+        ))
         .order_by(outgoing_requests::id.asc())
         .limit(limit as i64)
         .into_boxed();
@@ -1160,7 +1339,7 @@ async fn queued_requests(
 /// concurrent recovery cannot send an already-completed request.
 async fn claim_queued_requests(
     events: &[(i64, SendingEventType)],
-) -> AppResult<Vec<SendingEventType>> {
+) -> AppResult<Vec<(i64, SendingEventType)>> {
     connect()
         .transaction::<_, AppError, _>(async |conn| {
             let mut claimed = Vec::with_capacity(events.len());
@@ -1182,7 +1361,7 @@ async fn claim_queued_requests(
                 .execute(conn)
                 .await?;
                 if updated == 1 {
-                    claimed.push(event.clone());
+                    claimed.push((*id, event.clone()));
                 }
             }
 
@@ -1441,6 +1620,7 @@ mod tests {
             send_events(
                 OutgoingKind::Normal(remote.clone()),
                 vec![SendingEventType::Flush],
+                1,
             )
         });
         let results = tokio::time::timeout(

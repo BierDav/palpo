@@ -21,6 +21,8 @@ mod rtc;
 mod session;
 pub mod sync_msc4186;
 mod sync_v3;
+#[cfg(feature = "sync-v4")]
+mod sync_v4;
 mod third_party;
 mod to_device;
 mod unstable;
@@ -123,7 +125,19 @@ fn router_inner() -> Router {
                     ),
             )
     }
+    #[cfg(feature = "sync-v4")]
+    let client = client.push(
+        Router::with_path("v4/sync")
+            .hoop(hoops::auth_by_access_token)
+            .post(sync_v4::sync),
+    );
     client
+        .push(
+            Router::with_path("v3")
+                .hoop(hoops::auth_by_access_token)
+                .hoop(hoops::limit_rate)
+                .push(delayed_event::ScheduleDelayedEvent::V3.router()),
+        )
         .push(
             Router::with_path("v1")
                 .hoop(hoops::auth_by_access_token)
@@ -168,7 +182,9 @@ async fn search(
 ) -> JsonResult<SearchResBody> {
     let authed = depot.authed_info()?;
 
-    let search_criteria = body.search_categories.room_events.as_ref().unwrap();
+    let Some(search_criteria) = body.search_categories.room_events.as_ref() else {
+        return json_ok(SearchResBody::new(ResultCategories::new()));
+    };
     let room_events = crate::event::search::search_pdus(
         authed.user_id(),
         authed.device_id(),
@@ -222,14 +238,16 @@ fn get_capabilities(_aa: AuthArgs, depot: &mut Depot) -> JsonResult<Capabilities
         );
     }
     if conf.delayed_events.enable {
-        // MSC4140 limits capability, using the unstable-prefixed name.
-        capabilities.custom_capabilities.insert(
-            "org.matrix.msc4140.delayed_events".to_owned(),
-            json!({
-                "max_delay_ms": conf.delayed_events.max_delay_ms,
-                "max_scheduled": conf.delayed_events.max_scheduled,
-            }),
-        );
+        let limits = json!({
+            "max_delay_ms": conf.delayed_events.max_delay_ms,
+            "max_scheduled": conf.delayed_events.max_scheduled,
+        });
+        capabilities
+            .custom_capabilities
+            .insert("m.delayed_events".to_owned(), limits.clone());
+        capabilities
+            .custom_capabilities
+            .insert("org.matrix.msc4140.delayed_events".to_owned(), limits);
     }
     json_ok(CapabilitiesResBody { capabilities })
 }
@@ -319,6 +337,7 @@ fn supported_versions_body(delayed_events: bool) -> VersionsResBody {
     if delayed_events {
         // delayed events (https://github.com/matrix-org/matrix-spec-proposals/pull/4140)
         unstable_features.insert("org.matrix.msc4140".to_owned(), true);
+        unstable_features.insert("org.matrix.msc4140.stable".to_owned(), true);
     }
 
     #[cfg(feature = "unstable-msc4484")]
@@ -414,18 +433,16 @@ mod supported_versions_tests {
     /// MSC4140 is only advertised when delayed events are actually enabled.
     #[test]
     fn msc4140_flag_tracks_the_delayed_events_setting() {
-        assert_eq!(
-            supported_versions_body(false)
-                .unstable_features
-                .get("org.matrix.msc4140"),
-            None
-        );
-        assert_eq!(
-            supported_versions_body(true)
-                .unstable_features
-                .get("org.matrix.msc4140"),
-            Some(&true)
-        );
+        for flag in ["org.matrix.msc4140", "org.matrix.msc4140.stable"] {
+            assert_eq!(
+                supported_versions_body(false).unstable_features.get(flag),
+                None
+            );
+            assert_eq!(
+                supported_versions_body(true).unstable_features.get(flag),
+                Some(&true)
+            );
+        }
     }
 
     /// MSC4262 is only promised when the sliding sync extension is compiled in, so a build
@@ -484,13 +501,13 @@ mod router_tests {
     #[tokio::test]
     async fn current_delayed_event_routes_are_registered() {
         let prefix = "/client/unstable/org.matrix.msc4140";
-        assert!(
-            is_routed(
-                Method::PUT,
-                &format!("{prefix}/rooms/!room:example.org/delayed_event/m.room.message/txn")
-            )
-            .await
-        );
+        let schedule = "/rooms/!room:example.org/delayed_event/m.room.message/txn";
+        for version in ["/client/v3", prefix] {
+            assert!(is_routed(Method::PUT, &format!("{version}{schedule}")).await);
+        }
+        for version in ["/client/v1", "/client/r0"] {
+            assert!(!is_routed(Method::PUT, &format!("{version}{schedule}")).await);
+        }
         assert!(is_routed(Method::GET, "/client/v1/delayed_events/delay-id").await);
         assert!(is_routed(Method::POST, "/client/v1/delayed_events/delay-id/restart").await);
         assert!(is_routed(Method::GET, &format!("{prefix}/delayed_events/delay-id")).await);

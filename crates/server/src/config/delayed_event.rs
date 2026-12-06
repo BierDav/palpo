@@ -13,15 +13,15 @@ pub struct DelayedEventsConfig {
     /// feature is not advertised; lookup and management routes remain available
     /// so existing delayed events can still be inspected or cancelled, but they
     /// are not sent automatically until the feature is enabled again. Disabled
-    /// by default while MSC4140 is unstable.
+    /// by default.
     ///
     /// default: false
     #[serde(default)]
     pub enable: bool,
 
     /// The maximum delay in milliseconds a client may request for a delayed
-    /// event. Requests above this limit are rejected with the unstable
-    /// `ORG.MATRIX.MSC4140_DELAY_TOO_LARGE` error code.
+    /// event. Requests above this limit receive `M_DELAY_TOO_LARGE` on v3 or
+    /// `ORG.MATRIX.MSC4140_DELAY_TOO_LARGE` on the unstable endpoint.
     /// Defaults to 24 hours.
     ///
     /// default: 86400_000
