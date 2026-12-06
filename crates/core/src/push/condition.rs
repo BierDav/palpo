@@ -1,10 +1,12 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::ops::RangeBounds;
 use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 
+use indexmap::IndexMap;
 use regex::bytes::Regex;
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
@@ -68,6 +70,11 @@ impl RoomVersionFeature {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum PushCondition {
+    /// Whether this room is listed in the recipient's global `m.direct` account data.
+    #[cfg(feature = "unstable-msc4563")]
+    #[serde(rename = "eu.cyrneko.msc4563.direct_message")]
+    DirectMessage,
+
     /// A glob pattern match on a field of the event.
     EventMatch(EventMatchConditionData),
 
@@ -116,6 +123,8 @@ impl PushCondition {
             Self::EventMatch(_) => "event_match",
             #[allow(deprecated)]
             Self::ContainsDisplayName => "contains_display_name",
+            #[cfg(feature = "unstable-msc4563")]
+            Self::DirectMessage => "eu.cyrneko.msc4563.direct_message",
             Self::RoomMemberCount(_) => "room_member_count",
             Self::SenderNotificationPermission(_) => "sender_notification_permission",
             #[cfg(feature = "unstable-msc3931")]
@@ -135,8 +144,7 @@ impl PushCondition {
     ///
     /// Prefer to use the public variants of `PushCondition` where possible; this method is meant
     /// to be used for custom conditions only.
-    pub fn data(&self) -> std::borrow::Cow<'_, JsonObject> {
-        use std::borrow::Cow;
+    pub fn data(&self) -> Cow<'_, JsonObject> {
         fn serialize<T: Serialize>(obj: T) -> JsonObject {
             match serde_json::to_value(obj).expect("push condition serialization to succeed") {
                 serde_json::Value::Object(obj) => obj,
@@ -148,6 +156,8 @@ impl PushCondition {
             Self::EventMatch(c) => Cow::Owned(serialize(c)),
             #[allow(deprecated)]
             Self::ContainsDisplayName => Cow::Owned(JsonObject::new()),
+            #[cfg(feature = "unstable-msc4563")]
+            Self::DirectMessage => Cow::Owned(JsonObject::new()),
             Self::RoomMemberCount(c) => Cow::Owned(serialize(c)),
             Self::SenderNotificationPermission(c) => Cow::Owned(serialize(c)),
             #[cfg(feature = "unstable-msc3931")]
@@ -455,6 +465,8 @@ impl PushCondition {
                 value.matches_pattern(&context.user_display_name, true)
             }
             Self::RoomMemberCount(condition) => condition.applies(context),
+            #[cfg(feature = "unstable-msc4563")]
+            Self::DirectMessage => context.is_direct,
             Self::SenderNotificationPermission(condition) => condition.applies(event, context),
 
             #[cfg(feature = "unstable-msc3931")]
@@ -488,6 +500,10 @@ pub struct _CustomPushCondition {
 pub struct PushConditionRoomCtx {
     /// The ID of the room.
     pub room_id: OwnedRoomId,
+
+    /// Whether the recipient lists this room in `m.direct`.
+    #[cfg(feature = "unstable-msc4563")]
+    pub is_direct: bool,
 
     /// The number of members in the room.
     pub member_count: u64,
@@ -535,6 +551,8 @@ impl PushConditionRoomCtx {
             member_count,
             user_id,
             user_display_name,
+            #[cfg(feature = "unstable-msc4563")]
+            is_direct: false,
             power_levels: None,
             #[cfg(feature = "unstable-msc3931")]
             supported_features: Vec::new(),
@@ -618,9 +636,180 @@ trait CharExt {
     fn is_word_char(&self) -> bool;
 }
 
+/// The characters that can be part of a word, as the content of a regex character class.
+///
+/// This respects the spec, which defines a word boundary as any character not in the sets
+/// `[A-Z]`, `[a-z]`, `[0-9]` or `_`.
+#[cfg(not(feature = "compat-push-unicode-word-boundaries"))]
+const WORD_CHARS: &str = "A-Za-z0-9_";
+
+/// The characters that can be part of a word, as the content of a regex character class.
+///
+/// This deviates from the spec. It is adapted from the [Unicode word boundary rules], which don't
+/// define such a list, without Hangul because Korean attaches particles to words, and without emoji
+/// modifiers like `U+FE0F`.
+///
+/// [Unicode word boundary rules]: https://www.unicode.org/reports/tr29/#Word_Boundary_Rules
+#[cfg(feature = "compat-push-unicode-word-boundaries")]
+const WORD_CHARS: &str = r"\p{wb=ALetter}\p{wb=Hebrew_Letter}\p{wb=Numeric}\p{wb=ExtendNumLet}\p{wb=Extend}--[\p{sc=Hangul}\p{Variation_Selector}\p{Emoji_Modifier}]";
+
 impl CharExt for char {
     fn is_word_char(&self) -> bool {
+        #[cfg(feature = "compat-push-unicode-word-boundaries")]
+        if !self.is_ascii() {
+            static WORD_CHAR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                regex::Regex::new(&format!("^[{WORD_CHARS}]$"))
+                    .expect("regex construction should succeed")
+            });
+
+            return WORD_CHAR.is_match(self.encode_utf8(&mut [0; 4]));
+        }
+
         self.is_ascii_alphanumeric() || *self == '_'
+    }
+}
+
+const REGEX_CACHE_SHARDS: usize = 16;
+const REGEX_CACHE_SHARD_CAPACITY: usize = 256;
+const REGEX_CACHE_MAX_PATTERN_LEN: usize = 4096;
+
+#[derive(Clone)]
+struct CachedWordRegex {
+    regex: Option<Regex>,
+    #[cfg(test)]
+    compile_id: u64,
+}
+
+static WORD_REGEX_CACHE: LazyLock<[Mutex<IndexMap<String, CachedWordRegex>>; REGEX_CACHE_SHARDS]> =
+    LazyLock::new(|| {
+        std::array::from_fn(|_| Mutex::new(IndexMap::with_capacity(REGEX_CACHE_SHARD_CAPACITY)))
+    });
+
+#[cfg(test)]
+static NEXT_REGEX_COMPILE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn regex_shard_index(pattern: &str) -> usize {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &byte in pattern.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    (hash as usize) & (REGEX_CACHE_SHARDS - 1)
+}
+
+fn build_word_regex_pattern(pattern: &str) -> String {
+    // The match starts and ends at a word boundary. A non-word character there is a
+    // boundary itself, and so is a `*`, which can stretch to the start or end of the line.
+    // `\b` uses `\w` instead of `WORD_CHARS`, and lookarounds are not supported.
+    let non_word = format!("[^{WORD_CHARS}]");
+    let non_word_char = format!(r"[^\n{WORD_CHARS}]");
+    if pattern == "?" {
+        return format!("(?:^|{non_word}).(?:{non_word}|$)|{non_word_char}");
+    }
+
+    let (start, pattern) = if pattern.trim_start_matches('?').starts_with('*') {
+        (String::new(), pattern)
+    } else if let Some(rest) = pattern.strip_prefix('?') {
+        (format!("(?:(?:^|{non_word}).|{non_word_char})"), rest)
+    } else if pattern.chars().next().is_some_and(|c| c.is_word_char()) {
+        (format!("(?:^|{non_word})"), pattern)
+    } else {
+        (String::new(), pattern)
+    };
+    let (end, pattern) = if pattern.trim_end_matches('?').ends_with('*') {
+        (String::new(), pattern)
+    } else if let Some(rest) = pattern.strip_suffix('?') {
+        (format!("(?:.(?:{non_word}|$)|{non_word_char})"), rest)
+    } else if pattern
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_word_char())
+    {
+        (format!("(?:{non_word}|$)"), pattern)
+    } else {
+        (String::new(), pattern)
+    };
+
+    let mut regex = start;
+    let mut remaining = pattern;
+    while !remaining.is_empty() {
+        let is_wildcard = remaining.starts_with(['?', '*']);
+        let chunk_end = remaining
+            .find(|c| matches!(c, '?' | '*') != is_wildcard)
+            .unwrap_or(remaining.len());
+        let (chunk, rest) = remaining.split_at(chunk_end);
+        if is_wildcard {
+            regex.push_str(&chunk.wildcards_to_regex());
+        } else {
+            regex.push_str(&regex::escape(chunk));
+        }
+        remaining = rest;
+    }
+    regex.push_str(&end);
+    regex
+}
+
+fn compile_word_regex_entry(pattern: &str) -> CachedWordRegex {
+    let regex_pattern = build_word_regex_pattern(pattern);
+    CachedWordRegex {
+        regex: Regex::new(&regex_pattern).ok(),
+        #[cfg(test)]
+        compile_id: NEXT_REGEX_COMPILE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+fn cached_word_regex_entry(pattern: &str) -> CachedWordRegex {
+    if pattern.len() > REGEX_CACHE_MAX_PATTERN_LEN {
+        return compile_word_regex_entry(pattern);
+    }
+
+    let shard = &WORD_REGEX_CACHE[regex_shard_index(pattern)];
+    {
+        let mut cache = shard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((idx, _, entry)) = cache.get_full(pattern) {
+            let entry = entry.clone();
+            let last = cache.len() - 1;
+            if idx != last {
+                cache.move_index(idx, last);
+            }
+            return entry;
+        }
+    }
+
+    let compiled = compile_word_regex_entry(pattern);
+    let mut cache = shard
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((idx, _, entry)) = cache.get_full(pattern) {
+        let entry = entry.clone();
+        let last = cache.len() - 1;
+        if idx != last {
+            cache.move_index(idx, last);
+        }
+        return entry;
+    }
+    if cache.len() >= REGEX_CACHE_SHARD_CAPACITY {
+        cache.shift_remove_index(0);
+    }
+    cache.insert(pattern.to_owned(), compiled.clone());
+    compiled
+}
+
+fn word_regex(pattern: &str) -> Option<Regex> {
+    cached_word_regex_entry(pattern).regex
+}
+
+fn to_lowercase_cow(s: &str) -> Cow<'_, str> {
+    if s.is_ascii() {
+        if s.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(s.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(s)
+        }
+    } else {
+        Cow::Owned(s.to_lowercase())
     }
 }
 
@@ -654,8 +843,8 @@ trait StrExt {
     ///
     /// The pattern can be a glob with wildcards `*` and `?`.
     ///
-    /// A word boundary is defined as the start or end of the value, or any
-    /// character not in the sets `[A-Z]`, `[a-z]`, `[0-9]` or `_`.
+    /// A boundary is the start or end of the value or a non-word character.
+    /// `WORD_CHARS` defines the character class for the selected build.
     ///
     /// The match is case sensitive.
     fn matches_word(&self, pattern: &str) -> bool;
@@ -695,13 +884,17 @@ impl StrExt for str {
     }
 
     fn matches_pattern(&self, pattern: &str, match_words: bool) -> bool {
-        let value = &self.to_lowercase();
-        let pattern = &pattern.to_lowercase();
+        if !match_words && self.is_ascii() && pattern.is_ascii() && !pattern.contains(['?', '*']) {
+            return self.eq_ignore_ascii_case(pattern);
+        }
+
+        let value = to_lowercase_cow(self);
+        let pattern = to_lowercase_cow(pattern);
 
         if match_words {
-            value.matches_word(pattern)
+            value.matches_word(&pattern)
         } else {
-            WildMatch::new(pattern).matches(value)
+            WildMatch::new(&pattern).matches(&value)
         }
     }
 
@@ -716,40 +909,7 @@ impl StrExt for str {
         let has_wildcards = pattern.contains(['?', '*']);
 
         if has_wildcards {
-            let mut chunks: Vec<String> = vec![];
-            let mut prev_wildcard = false;
-            let mut chunk_start = 0;
-
-            for (i, c) in pattern.char_indices() {
-                if matches!(c, '?' | '*') && !prev_wildcard {
-                    if i != 0 {
-                        chunks.push(regex::escape(&pattern[chunk_start..i]));
-                        chunk_start = i;
-                    }
-
-                    prev_wildcard = true;
-                } else if prev_wildcard {
-                    let chunk = &pattern[chunk_start..i];
-                    chunks.push(chunk.wildcards_to_regex());
-
-                    chunk_start = i;
-                    prev_wildcard = false;
-                }
-            }
-
-            let len = pattern.len();
-            if !prev_wildcard {
-                chunks.push(regex::escape(&pattern[chunk_start..len]));
-            } else if prev_wildcard {
-                let chunk = &pattern[chunk_start..len];
-                chunks.push(chunk.wildcards_to_regex());
-            }
-
-            // The word characters in ASCII compatible mode (with the `-u` flag) match the
-            // definition in the spec: any character not in the set `[A-Za-z0-9_]`.
-            let regex = format!(r"(?-u:^|\W|\b){}(?-u:\b|\W|$)", chunks.concat());
-            let re = Regex::new(&regex).expect("regex construction should succeed");
-            re.is_match(self.as_bytes())
+            word_regex(pattern).is_some_and(|re| re.is_match(self.as_bytes()))
         } else {
             match self.find(pattern) {
                 Some(start) => {
@@ -812,6 +972,243 @@ type HasThreadSubscriptionFuture<'a> = Pin<Box<dyn Future<Output = bool> + 'a>>;
 #[cfg(not(target_family = "wasm"))]
 type HasThreadSubscriptionFn =
     dyn for<'a> Fn(&'a EventId) -> HasThreadSubscriptionFuture<'a> + Send + Sync;
+
+#[cfg(test)]
+mod word_matching_tests {
+    use super::StrExt;
+
+    #[test]
+    fn words_match() {
+        assert!("foo bar".matches_word("foo"));
+        assert!(!"Foo bar".matches_word("foo"));
+        assert!(!"foobar".matches_word("foo"));
+        assert!("foobar foo".matches_word("foo"));
+        assert!(!"foobar foobar".matches_word("foo"));
+        assert!(!"foobar bar".matches_word("bar bar"));
+        assert!("foobar bar bar".matches_word("bar bar"));
+        assert!(!"foobar bar barfoo".matches_word("bar bar"));
+        assert!("conduit ⚡️".matches_word("conduit ⚡️"));
+        assert!("conduit ⚡️".matches_word("conduit"));
+        assert!("conduit ⚡️".matches_word("⚡️"));
+        assert!("conduit⚡️".matches_word("conduit"));
+        assert!("conduit⚡️".matches_word("⚡️"));
+        assert!("⚡️conduit".matches_word("conduit"));
+        assert!("⚡️conduit".matches_word("⚡️"));
+        assert!("Ruma Dev👩‍💻".matches_word("Dev"));
+        assert!("Ruma Dev👩‍💻".matches_word("👩‍💻"));
+        assert!("Ruma Dev👩‍💻".matches_word("Dev👩‍💻"));
+
+        // Regex syntax is escaped
+        assert!(!"matrix".matches_word(r"\w*"));
+        assert!(r"\w".matches_word(r"\w*"));
+        assert!(!"matrix".matches_word("[a-z]*"));
+        assert!("[a-z] and [0-9]".matches_word("[a-z]*"));
+        assert!(!"m".matches_word("[[:alpha:]]?"));
+        assert!("[[:alpha:]]!".matches_word("[[:alpha:]]?"));
+
+        // From the spec: <https://spec.matrix.org/v1.19/client-server-api/#conditions-1>
+        assert!("An example event.".matches_word("ex*ple"));
+        assert!("exple".matches_word("ex*ple"));
+        assert!("An exciting triple-whammy".matches_word("ex*ple"));
+    }
+
+    #[test]
+    #[cfg(feature = "compat-push-unicode-word-boundaries")]
+    fn unicode_words_match() {
+        assert!(!"ǝlqɐʇ".matches_word("lq"));
+        assert!(!"ǝlqɐʇ".matches_word("l*q"));
+        assert!(!"passé".matches_word("pass"));
+        assert!(!"cafe\u{301}".matches_word("cafe"));
+        assert!("Ruma Dev👩‍💻".matches_word("Dev"));
+        assert!("conduit⚡️".matches_word("conduit"));
+        assert!("⚡️conduit".matches_word("conduit"));
+        assert!("👍🏻conduit".matches_word("conduit"));
+        assert!("❤️you".matches_word("❤️"));
+        assert!("foo.bar".matches_word("foo"));
+        assert!("สวัสดีครับ".matches_word("ครับ"));
+        assert!("私は東京に住む".matches_word("東京"));
+        assert!("Linuxを使う".matches_word("Linux"));
+        assert!("서울에".matches_word("서울"));
+        assert!(!"ǝlq".matches_word("?q"));
+        assert!("-lq".matches_word("?q"));
+        assert!(!"lqɐ".matches_word("l?"));
+        assert!(!"éa".matches_word("?"));
+        assert!("é".matches_word("?"));
+        assert!("passé crème".matches_word("pass? cr?me"));
+        assert!(!"passés".matches_word("pass?"));
+        assert!("Ελληνικά".matches_word("Ελλ*κά"));
+        assert!(!"Ελληνικά".matches_word("Ελλ?"));
+        assert!("私は東京に住む".matches_word("東?"));
+        assert!(!"ǝlqɐʇx".matches_word("ǝ*ɐ?"));
+    }
+
+    #[test]
+    fn consecutive_wildcards_keep_their_minimum_length() {
+        assert!("axxb".matches_word("a?**?b"));
+        assert!(!"axb".matches_word("a?**?b"));
+        assert!("mid-word!".matches_word("*word?"));
+        assert_eq!(
+            "passé".matches_word("pass"),
+            !cfg!(feature = "compat-push-unicode-word-boundaries")
+        );
+        assert_eq!(
+            "passé".matches_word("p*s"),
+            !cfg!(feature = "compat-push-unicode-word-boundaries")
+        );
+    }
+
+    #[test]
+    fn compiled_word_regex_cache_reuses_entries_and_evicts_lru_within_shard_bounds() {
+        use super::{
+            REGEX_CACHE_SHARD_CAPACITY, WORD_REGEX_CACHE, cached_word_regex_entry,
+            regex_shard_index,
+        };
+
+        let hot_pattern = "cache_reuse_hot_ex*ple_?9";
+        let first = cached_word_regex_entry(hot_pattern);
+        let second = cached_word_regex_entry(hot_pattern);
+        assert_eq!(
+            first.compile_id, second.compile_id,
+            "identical wildcard pattern must reuse cached compiled Regex"
+        );
+        assert!(
+            first
+                .regex
+                .as_ref()
+                .unwrap()
+                .is_match(b"prefix cache_reuse_hot_example_a9 suffix")
+        );
+        assert!(
+            !first
+                .regex
+                .as_ref()
+                .unwrap()
+                .is_match(b"prefix cache_reuse_hot_example_a9x suffix")
+        );
+
+        // Case-insensitive `matches_pattern` normalizes uppercase patterns to the same cache key.
+        assert!(
+            "prefix cache_reuse_hot_example_z9!".matches_pattern("CACHE_REUSE_HOT_EX*PLE_?9", true)
+        );
+        let after_uppercase = cached_word_regex_entry(hot_pattern);
+        assert_eq!(first.compile_id, after_uppercase.compile_id);
+
+        // Fill a single shard past capacity while refreshing `pinned` so LRU keeps `pinned`
+        // and evicts `cold_oldest` without exceeding `REGEX_CACHE_SHARD_CAPACITY`.
+        let target_shard = regex_shard_index("lru_probe_seed*");
+        let mut same_shard_patterns = Vec::with_capacity(REGEX_CACHE_SHARD_CAPACITY + 4);
+        let mut idx = 0usize;
+        while same_shard_patterns.len() < REGEX_CACHE_SHARD_CAPACITY + 2 {
+            let candidate = format!("lru_shard_probe_{idx}_*");
+            if regex_shard_index(&candidate) == target_shard {
+                same_shard_patterns.push(candidate);
+            }
+            idx += 1;
+        }
+
+        let cold_oldest = &same_shard_patterns[0];
+        let pinned = &same_shard_patterns[1];
+        let cold_initial_id = cached_word_regex_entry(cold_oldest).compile_id;
+        let pinned_initial_id = cached_word_regex_entry(pinned).compile_id;
+
+        for filler in &same_shard_patterns[2..REGEX_CACHE_SHARD_CAPACITY] {
+            cached_word_regex_entry(filler);
+        }
+        // Touch `pinned` so it becomes MRU before inserting overflow entries.
+        assert_eq!(
+            cached_word_regex_entry(pinned).compile_id,
+            pinned_initial_id
+        );
+
+        for overflow in &same_shard_patterns[REGEX_CACHE_SHARD_CAPACITY..] {
+            cached_word_regex_entry(overflow);
+        }
+
+        let shard_len = WORD_REGEX_CACHE[target_shard].lock().unwrap().len();
+        assert!(
+            shard_len <= REGEX_CACHE_SHARD_CAPACITY,
+            "shard grew past capacity: {shard_len}"
+        );
+        assert_eq!(
+            cached_word_regex_entry(pinned).compile_id,
+            pinned_initial_id,
+            "MRU entry should remain cached across shard eviction"
+        );
+        let cold_recompiled_id = cached_word_regex_entry(cold_oldest).compile_id;
+        assert!(
+            cold_recompiled_id > cold_initial_id,
+            "evicted LRU entry should recompile cleanly on next lookup"
+        );
+    }
+
+    #[tokio::test]
+    async fn ruleset_flattened_evaluation_matches_raw_and_pattern_fast_paths() {
+        use serde_json::json;
+
+        use crate::push::{Action, FlattenedJson, PushConditionRoomCtx, Ruleset};
+        use crate::serde::RawJson;
+        use crate::{RoomId, UserId};
+
+        // Non-word glob and exact ASCII/Unicode case-insensitive accuracy.
+        assert!("m.room.message".matches_pattern("m.room.message", false));
+        assert!("M.ROOM.MESSAGE".matches_pattern("m.room.message", false));
+        assert!(!"m.room.encrypted".matches_pattern("m.room.message", false));
+        assert!("Lunch plans".matches_pattern("lunc?*", false));
+        assert!(!"lunc".matches_pattern("lunc?*", false));
+        assert!(
+            "straße".matches_pattern("STRASSE", false)
+                == "straße".to_lowercase().eq(&"STRASSE".to_lowercase())
+        );
+
+        let recipient = UserId::parse("@alice:example.org").unwrap();
+        let ruleset = Ruleset::server_default(&recipient);
+        let ctx = PushConditionRoomCtx::new(
+            RoomId::parse("!room:example.org").unwrap(),
+            2,
+            recipient.clone(),
+            "Alice Wonderland".into(),
+        );
+
+        let mention_raw = RawJson::<serde_json::Value>::from_value(&json!({
+            "type": "m.room.message",
+            "sender": "@bob:example.org",
+            "content": {
+                "msgtype": "m.text",
+                "body": "ping alice right now"
+            }
+        }))
+        .unwrap();
+        let mention_flat = FlattenedJson::from_raw(&mention_raw);
+        let raw_actions = ruleset.get_actions(&mention_raw, &ctx).await;
+        let flat_actions = ruleset.get_actions_flattened(&mention_flat, &ctx).await;
+        assert_eq!(
+            serde_json::to_value(raw_actions).unwrap(),
+            serde_json::to_value(flat_actions).unwrap()
+        );
+        assert!(
+            flat_actions
+                .iter()
+                .any(|action| matches!(action, Action::Notify))
+        );
+
+        let own_raw = RawJson::<serde_json::Value>::from_value(&json!({
+            "type": "m.room.message",
+            "sender": "@alice:example.org",
+            "content": {
+                "msgtype": "m.text",
+                "body": "alice talking to herself"
+            }
+        }))
+        .unwrap();
+        let own_flat = FlattenedJson::from_raw(&own_raw);
+        assert!(
+            ruleset
+                .get_actions_flattened(&own_flat, &ctx)
+                .await
+                .is_empty()
+        );
+    }
+}
 
 #[cfg(test)]
 mod serde_tests {

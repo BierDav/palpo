@@ -11,6 +11,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
+sync-v4 = ["palpo-core/unstable-msc4186", "dep:js_option"]
+unstable-msc4563 = ["palpo-data/unstable-msc4563"]
+compat-push-unicode-word-boundaries = ["palpo-core/compat-push-unicode-word-boundaries"]
 # OAuth administration authorization is independent of event-format extensions.
 unstable-msc4484 = []
 unstable-msc4363 = ["palpo-core/unstable-msc4363", "unstable-msc4484"]
@@ -26,9 +29,11 @@ unstable-msc4495 = ["palpo-core/unstable-msc4495"]
 unstable-msc4532 = ["palpo-core/unstable-msc4532", "palpo-data/unstable-msc4532", "unstable-msc4495"]
 unstable-msc4559 = ["palpo-core/unstable-msc4559", "unstable-msc4532"]
 unstable-msc4560 = ["palpo-core/unstable-msc4560"]
+unstable-msc4360 = ["palpo-core/unstable-msc4360"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 [dependencies]
+js_option = { workspace = true, optional = true }
 ctor = { workspace = true }
 dtor = { workspace = true }
 anyhow = { workspace = true }
@@ -200,7 +205,7 @@ strum_macros = { workspace = true }
 tempfile = { workspace = true }
 termimad = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros", "parking_lot", "process"] }
+tokio = { workspace = true, features = ["macros", "parking_lot", "process", "signal"] }
 tokio-stream = { workspace = true, features = ["sync"] }
 tokio-util = { workspace = true, features = ["io"] }
 toml = { workspace = true, features = ["serde"] }
