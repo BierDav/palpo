@@ -24,8 +24,8 @@ use crate::core::events::{
     StateEventType, TimelineEventType,
 };
 use crate::core::identifiers::*;
-use crate::core::room_version_rules::RoomIdFormatVersion;
-use crate::core::serde::canonical_json::CANONICALJSON_MAX_INT;
+use crate::core::room_version_rules::{RedactionRules, RoomIdFormatVersion};
+use crate::core::serde::canonical_json::{CANONICALJSON_MAX_INT, redact_content_in_place};
 use crate::core::serde::{
     CanonicalJsonObject, CanonicalJsonValue, JsonObject, JsonValue, RawJson, RawJsonValue,
     default_false, to_canonical_object, to_canonical_value, validate_canonical_json,
@@ -443,47 +443,64 @@ pub struct PduEvent {
 impl PduEvent {
     #[tracing::instrument]
     pub fn redact(&mut self, reason: &PduEvent) -> AppResult<()> {
-        let allowed: &[&str] = match self.event_ty {
-            TimelineEventType::RoomMember => &["join_authorised_via_users_server", "membership"],
-            TimelineEventType::RoomCreate => &["creator"],
-            TimelineEventType::RoomJoinRules => &["join_rule"],
-            TimelineEventType::RoomPowerLevels => &[
-                "ban",
-                "events",
-                "events_default",
-                "kick",
-                "redact",
-                "state_default",
-                "users",
-                "users_default",
-            ],
-            TimelineEventType::RoomHistoryVisibility => &["history_visibility"],
-            _ => &[],
-        };
+        self.redact_with_rules(&RedactionRules::V11, reason)
+    }
 
-        let mut old_content = self
-            .get_content::<BTreeMap<String, serde_json::Value>>()
+    #[tracing::instrument]
+    pub fn redact_for_version(
+        &mut self,
+        room_version: &RoomVersionId,
+        reason: &PduEvent,
+    ) -> AppResult<()> {
+        let rules = room::get_version_rules(room_version)
+            .map(|r| r.redaction)
+            .unwrap_or(RedactionRules::V11);
+        self.redact_with_rules(&rules, reason)
+    }
+
+    #[tracing::instrument]
+    pub fn redact_with_rules(
+        &mut self,
+        rules: &RedactionRules,
+        reason: &PduEvent,
+    ) -> AppResult<()> {
+        let mut content = match to_canonical_object(&self.content) {
+            Ok(content) => content,
+            Err(_) => {
+                // Pre-v6 rooms may carry non-canonical floats in unretained fields.
+                let raw = self
+                    .get_content::<BTreeMap<String, JsonValue>>()
+                    .map_err(|_| AppError::internal("PDU in db has invalid content."))?;
+                raw.into_iter()
+                    .filter_map(|(k, v)| to_canonical_value(v).ok().map(|v| (k, v)))
+                    .collect()
+            }
+        };
+        redact_content_in_place(&mut content, rules, self.event_ty.to_string())
             .map_err(|_| AppError::internal("PDU in db has invalid content."))?;
 
-        let mut new_content = serde_json::Map::new();
+        // Top-level `redacts` is never retained on a redacted event; in room versions
+        // 11+, `content.redacts` is retained by `redact_content_in_place` instead.
+        self.redacts = None;
 
-        for key in allowed {
-            if let Some(value) = old_content.remove(*key) {
-                new_content.insert((*key).to_owned(), value);
-            }
-        }
-
-        self.unsigned = BTreeMap::new();
+        // Keep the local scheduling reference available to the sender after redaction.
+        self.unsigned.retain(|key, _| key == STORED_DELAY_ID_KEY);
         self.unsigned.insert(
             "redacted_because".to_owned(),
             to_raw_value(reason).expect("to_raw_value(PduEvent) always works"),
         );
 
         // MSC4354 leaves the sticky object unprotected from redaction: a redacted sticky
-        // event is an ordinary event.
+        // event is an ordinary event. Top-level `origin`, `membership`, and `prev_state`
+        // are retained only prior to room version 11.
         self.extra_data.remove(STICKY_KEY);
+        self.extra_data.retain(|key, _| {
+            rules.keep_origin_membership_prev_state
+                && matches!(key.as_str(), "origin" | "membership" | "prev_state")
+        });
+        self.thread_latest = None;
 
-        self.content = to_raw_value(&new_content).expect("to string always works");
+        self.content = to_raw_value(&content).expect("to string always works");
 
         Ok(())
     }
@@ -491,24 +508,32 @@ impl PduEvent {
     pub fn redacts_id(&self, room_version: &RoomVersionId) -> Option<OwnedEventId> {
         use RoomVersionId::*;
 
-        if self.event_ty != TimelineEventType::RoomRedaction {
+        if self.event_ty != TimelineEventType::RoomRedaction || self.state_key.is_some() {
             return None;
         }
 
-        match *room_version {
-            V1 | V2 | V3 | V4 | V5 | V6 | V7 | V8 | V9 | V10 => self.redacts.clone(),
-            _ => {
-                self.get_content::<RoomRedactionEventContent>()
-                    .ok()?
-                    .redacts
-            }
+        let content_redacts = room_version
+            .rules()
+            .map(|rules| rules.redaction.content_field_redacts)
+            .unwrap_or(!matches!(
+                *room_version,
+                V1 | V2 | V3 | V4 | V5 | V6 | V7 | V8 | V9 | V10
+            ));
+
+        if content_redacts {
+            self.get_content::<RoomRedactionEventContent>()
+                .ok()?
+                .redacts
+        } else {
+            self.redacts.clone()
         }
     }
 
     /// Strip unsigned metadata which is only visible to the event sender.
     pub fn remove_sender_only_unsigned(&mut self) -> AppResult<()> {
         self.unsigned.remove("transaction_id");
-        self.unsigned.remove(DELAY_ID_UNSIGNED_KEY);
+        self.unsigned.remove(STORED_DELAY_ID_KEY);
+        self.unsigned.remove(DELAY_ID_KEY);
         Ok(())
     }
 
@@ -521,6 +546,8 @@ impl PduEvent {
         let originating_device =
             is_sender && device_id.is_some() && self.transaction_device.as_deref() == device_id;
         if originating_device
+            && !self.unsigned.contains_key(STORED_DELAY_ID_KEY)
+            && !self.unsigned.contains_key(DELAY_ID_KEY)
             && !self.unsigned.contains_key("redacted_because")
             && !self.unsigned.contains_key("m.relations")
         {
@@ -531,8 +558,9 @@ impl PduEvent {
                 unsigned.insert("transaction_id".into(), txn.clone());
             }
             // MSC4140: the delay id is visible to every device of the sender.
-            if is_sender && let Some(delay_id) = self.unsigned.get(DELAY_ID_UNSIGNED_KEY) {
-                unsigned.insert(DELAY_ID_UNSIGNED_KEY.into(), delay_id.clone());
+            if is_sender && let Some(delay_id) = self.unsigned.get(STORED_DELAY_ID_KEY) {
+                unsigned.insert(DELAY_ID_KEY.into(), delay_id.clone());
+                unsigned.insert(STORED_DELAY_ID_KEY.into(), delay_id.clone());
             }
             // A thread's summary goes to the user its latest reply was checked for.
             if let Some((reader, latest)) = &self.thread_latest
@@ -565,7 +593,8 @@ impl PduEvent {
     fn unsigned_without_transaction_id(&self) -> BTreeMap<String, Box<RawJsonValue>> {
         let mut unsigned = self.unsigned.clone();
         unsigned.remove("transaction_id");
-        unsigned.remove(DELAY_ID_UNSIGNED_KEY);
+        unsigned.remove(STORED_DELAY_ID_KEY);
+        unsigned.remove(DELAY_ID_KEY);
         // Embedded events have independent senders and devices. Old stored bundles
         // may predate the privacy filtering at their creation sites.
         for key in ["redacted_because", "m.relations"] {
@@ -1539,9 +1568,9 @@ impl Default for PduBuilder {
     }
 }
 
-/// MSC4140 unsigned field naming the delayed event which produced a PDU. Like
-/// `transaction_id`, it is only visible to the event sender and never federated.
-pub(crate) const DELAY_ID_UNSIGNED_KEY: &str = "org.matrix.msc4140.delay_id";
+/// The database promotion trigger uses the original MSC4140 key for crash recovery.
+pub(crate) const STORED_DELAY_ID_KEY: &str = "org.matrix.msc4140.delay_id";
+const DELAY_ID_KEY: &str = "delay_id";
 
 /// Only event metadata is private; similarly named fields inside content are user data.
 ///
@@ -1552,7 +1581,8 @@ fn strip_embedded_metadata(value: &mut JsonValue) {
         JsonValue::Object(object) => {
             if let Some(JsonValue::Object(unsigned)) = object.get_mut("unsigned") {
                 unsigned.remove("transaction_id");
-                unsigned.remove(DELAY_ID_UNSIGNED_KEY);
+                unsigned.remove(STORED_DELAY_ID_KEY);
+                unsigned.remove(DELAY_ID_KEY);
                 if let Some(JsonValue::Object(relations)) = unsigned.get_mut("m.relations") {
                     relations.remove("m.thread");
                 }
@@ -1578,7 +1608,8 @@ pub(crate) fn sanitize_federation_unsigned(pdu: &mut CanonicalJsonObject) {
         return;
     };
     unsigned.remove("transaction_id");
-    unsigned.remove(DELAY_ID_UNSIGNED_KEY);
+    unsigned.remove(STORED_DELAY_ID_KEY);
+    unsigned.remove(DELAY_ID_KEY);
     for key in ["redacted_because", "m.relations"] {
         if let Some(value) = unsigned.get_mut(key) {
             let mut json = serde_json::to_value(&*value).expect("valid canonical JSON");
@@ -1730,7 +1761,7 @@ mod sender_only_unsigned_tests {
         let mut event = event_with_transaction_id();
         event.transaction_device = Some("PHONE".into());
         event.unsigned.insert(
-            DELAY_ID_UNSIGNED_KEY.to_owned(),
+            STORED_DELAY_ID_KEY.to_owned(),
             to_raw_value("delay").unwrap(),
         );
         let bob: OwnedUserId = "@bob:example.org".try_into().unwrap();
@@ -1740,44 +1771,38 @@ mod sender_only_unsigned_tests {
             let json: JsonValue =
                 serde_json::from_str(event.to_room_event_for(&event.sender, device).as_str())
                     .unwrap();
-            assert_eq!(
-                json.pointer("/unsigned/org.matrix.msc4140.delay_id"),
-                Some(&json!("delay"))
-            );
+            for key in [DELAY_ID_KEY, STORED_DELAY_ID_KEY] {
+                assert_eq!(json["unsigned"][key], "delay");
+            }
         }
-        let json: JsonValue =
+        // Either spelling in input must be stripped before building a shared event.
+        event
+            .unsigned
+            .insert(DELAY_ID_KEY.into(), to_raw_value("delay").unwrap());
+        let other: JsonValue =
             serde_json::from_str(event.to_room_event_for(&bob, Some(laptop)).as_str()).unwrap();
-        assert!(
-            json.pointer("/unsigned/org.matrix.msc4140.delay_id")
-                .is_none()
-        );
-
-        let nested: JsonValue = serde_json::from_str(
+        let shared: JsonValue = serde_json::from_str(
             event
                 .to_message_like_event_without_transaction_id()
                 .as_str(),
         )
         .unwrap();
-        assert!(
-            nested
-                .pointer("/unsigned/org.matrix.msc4140.delay_id")
-                .is_none()
-        );
-
-        let mut federation: CanonicalJsonObject =
-            serde_json::from_value(serde_json::to_value(&event).unwrap()).unwrap();
+        let mut federation = to_canonical_object(&event).unwrap();
         sanitize_federation_unsigned(&mut federation);
-        let federation = serde_json::to_value(&federation).unwrap();
-        assert!(
-            federation
-                .pointer("/unsigned/org.matrix.msc4140.delay_id")
-                .is_none()
-        );
-        assert!(federation.pointer("/unsigned/transaction_id").is_none());
-
+        let federation = serde_json::to_value(federation).unwrap();
+        for form in [other, shared, federation] {
+            for key in ["transaction_id", DELAY_ID_KEY, STORED_DELAY_ID_KEY] {
+                assert!(form["unsigned"].get(key).is_none(), "{key}");
+            }
+        }
+        event.redact(&event_with_transaction_id()).unwrap();
+        let redacted: JsonValue =
+            serde_json::from_str(event.to_room_event_for(&event.sender, None).as_str()).unwrap();
+        assert_eq!(redacted["unsigned"][DELAY_ID_KEY], "delay");
         event.remove_sender_only_unsigned().unwrap();
-        assert!(!event.unsigned.contains_key(DELAY_ID_UNSIGNED_KEY));
-        assert!(!event.unsigned.contains_key("transaction_id"));
+        for key in ["transaction_id", DELAY_ID_KEY, STORED_DELAY_ID_KEY] {
+            assert!(!event.unsigned.contains_key(key));
+        }
     }
 
     #[test]
@@ -1865,7 +1890,8 @@ mod sender_only_unsigned_tests {
         let embedded = json!({
             "type": "m.room.message", "sender": "@other:example.org",
             "content": {"unsigned": {"transaction_id": "user content"}},
-            "unsigned": {"transaction_id": "private nested transaction", "age": 12}
+            "unsigned": {"transaction_id": "private nested transaction", "age": 12,
+                "delay_id": "delay", "org.matrix.msc4140.delay_id": "delay"}
         });
         event
             .unsigned
@@ -1890,10 +1916,9 @@ mod sender_only_unsigned_tests {
                 "/unsigned/m.relations/m.thread/latest_event",
                 "/unsigned/m.relations/m.replace",
             ] {
-                assert!(
-                    json.pointer(&format!("{path}/unsigned/transaction_id"))
-                        .is_none()
-                );
+                for key in ["transaction_id", DELAY_ID_KEY, STORED_DELAY_ID_KEY] {
+                    assert!(json.pointer(&format!("{path}/unsigned/{key}")).is_none());
+                }
                 assert_eq!(
                     json.pointer(&format!("{path}/unsigned/age")),
                     Some(&json!(12))
@@ -1918,11 +1943,13 @@ mod sender_only_unsigned_tests {
             "/unsigned/redacted_because",
             "/unsigned/m.relations/m.replace",
         ] {
-            assert!(
-                federation
-                    .pointer(&format!("{path}/unsigned/transaction_id"))
-                    .is_none()
-            );
+            for key in ["transaction_id", DELAY_ID_KEY, STORED_DELAY_ID_KEY] {
+                assert!(
+                    federation
+                        .pointer(&format!("{path}/unsigned/{key}"))
+                        .is_none()
+                );
+            }
             assert_eq!(
                 federation.pointer(&format!("{path}/content/unsigned/transaction_id")),
                 Some(&json!("user content"))
@@ -2072,5 +2099,139 @@ mod filter_tests {
         };
         assert!(text.can_pass_filter(&without_url));
         assert!(!image.can_pass_filter(&without_url));
+    }
+
+    #[test]
+    fn redact_for_version_preserves_room_version_specific_keys() {
+        let reason = message(json!({"reason": "cleanup"}));
+
+        // V11/V12 m.room.create keeps full content (`room_version`, `additional_creators`),
+        // whereas V1-V10 keeps only `creator`.
+        let mut create_v12 = PduEvent {
+            event_ty: TimelineEventType::RoomCreate,
+            state_key: Some(String::new()),
+            content: to_raw_value(&json!({
+                "room_version": "12",
+                "additional_creators": ["@coowner:example.org"],
+                "m.federate": false
+            }))
+            .unwrap(),
+            extra_data: BTreeMap::from([
+                ("origin".to_owned(), json!("example.org")),
+                (STICKY_KEY.to_owned(), json!({"duration_ms": 60_000})),
+            ]),
+            ..message(json!({}))
+        };
+        create_v12
+            .redact_for_version(&RoomVersionId::V12, &reason)
+            .unwrap();
+        let v12_content: JsonValue = serde_json::from_str(create_v12.content.get()).unwrap();
+        assert_eq!(
+            v12_content,
+            json!({
+                "room_version": "12",
+                "additional_creators": ["@coowner:example.org"],
+                "m.federate": false
+            })
+        );
+        assert!(!create_v12.extra_data.contains_key("origin"));
+        assert!(!create_v12.extra_data.contains_key(STICKY_KEY));
+
+        let mut create_v10 = PduEvent {
+            event_ty: TimelineEventType::RoomCreate,
+            state_key: Some(String::new()),
+            content: to_raw_value(&json!({
+                "creator": "@alice:example.org",
+                "room_version": "10",
+                "m.federate": true
+            }))
+            .unwrap(),
+            extra_data: BTreeMap::from([("origin".to_owned(), json!("example.org"))]),
+            ..message(json!({}))
+        };
+        create_v10
+            .redact_for_version(&RoomVersionId::V10, &reason)
+            .unwrap();
+        let v10_content: JsonValue = serde_json::from_str(create_v10.content.get()).unwrap();
+        assert_eq!(v10_content, json!({"creator": "@alice:example.org"}));
+        assert_eq!(
+            create_v10.extra_data.get("origin"),
+            Some(&json!("example.org"))
+        );
+
+        // V8+ m.room.join_rules keeps `allow`; V6 strips `allow`.
+        let join_rules_content = json!({
+            "join_rule": "restricted",
+            "allow": [{"type": "m.room_membership", "room_id": "!space:example.org"}],
+            "extra": "drop"
+        });
+        let mut jr_v11 = PduEvent {
+            event_ty: TimelineEventType::RoomJoinRules,
+            state_key: Some(String::new()),
+            content: to_raw_value(&join_rules_content).unwrap(),
+            ..message(json!({}))
+        };
+        jr_v11
+            .redact_for_version(&RoomVersionId::V11, &reason)
+            .unwrap();
+        let jr_v11_json: JsonValue = serde_json::from_str(jr_v11.content.get()).unwrap();
+        assert_eq!(
+            jr_v11_json,
+            json!({
+                "join_rule": "restricted",
+                "allow": [{"type": "m.room_membership", "room_id": "!space:example.org"}]
+            })
+        );
+
+        let mut jr_v6 = PduEvent {
+            event_ty: TimelineEventType::RoomJoinRules,
+            state_key: Some(String::new()),
+            content: to_raw_value(&join_rules_content).unwrap(),
+            ..message(json!({}))
+        };
+        jr_v6
+            .redact_for_version(&RoomVersionId::V6, &reason)
+            .unwrap();
+        let jr_v6_json: JsonValue = serde_json::from_str(jr_v6.content.get()).unwrap();
+        assert_eq!(jr_v6_json, json!({"join_rule": "restricted"}));
+
+        // V11+ m.room.power_levels keeps `invite` and m.room.redaction keeps `content.redacts`.
+        let mut pl_v11 = PduEvent {
+            event_ty: TimelineEventType::RoomPowerLevels,
+            state_key: Some(String::new()),
+            content: to_raw_value(
+                &json!({"invite": 50, "redact": 50, "notifications": {"room": 20}}),
+            )
+            .unwrap(),
+            ..message(json!({}))
+        };
+        pl_v11
+            .redact_for_version(&RoomVersionId::V11, &reason)
+            .unwrap();
+        let pl_v11_json: JsonValue = serde_json::from_str(pl_v11.content.get()).unwrap();
+        assert_eq!(pl_v11_json, json!({"invite": 50, "redact": 50}));
+
+        let mut redaction_v11 = PduEvent {
+            event_ty: TimelineEventType::RoomRedaction,
+            content: to_raw_value(&json!({"redacts": "$target:example.org", "reason": "spam"}))
+                .unwrap(),
+            ..message(json!({}))
+        };
+        assert_eq!(
+            redaction_v11
+                .redacts_id(&RoomVersionId::V11)
+                .as_deref()
+                .map(EventId::as_str),
+            Some("$target:example.org")
+        );
+        redaction_v11
+            .redact_for_version(&RoomVersionId::V11, &reason)
+            .unwrap();
+        let redaction_v11_json: JsonValue =
+            serde_json::from_str(redaction_v11.content.get()).unwrap();
+        assert_eq!(
+            redaction_v11_json,
+            json!({"redacts": "$target:example.org"})
+        );
     }
 }
