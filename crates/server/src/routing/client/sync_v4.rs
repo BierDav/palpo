@@ -159,7 +159,7 @@ pub(super) async fn sync(
         .unwrap_or_default()
         .min(Duration::from_secs(30));
     let baseline = if body.pos.is_some() && !timeout.is_zero() {
-        Some(crate::watcher::Watcher::new(user, device, false).await?)
+        Some(crate::watcher::load_watch_snapshot(user, device, false).await?)
     } else {
         None
     };
@@ -168,7 +168,7 @@ pub(super) async fn sync(
         && prior.counts == next.counts
         && let Some(baseline) = baseline
     {
-        if crate::watcher::wait_for_updates(timeout, user, device, false, None, baseline).await? {
+        if crate::watcher::wait_for_updates(timeout, user, device, false, None, &baseline).await? {
             (result, next) = compute(user, device, &body, &prior).await?;
         }
     }

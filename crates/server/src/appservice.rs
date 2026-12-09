@@ -238,19 +238,30 @@ pub async fn get_registration(id: &str) -> AppResult<Option<Registration>> {
         Ok(None)
     }
 }
+pub(crate) fn as_token_matches(stored_as_token: &str, presented_token: &str) -> bool {
+    let presented_digest = crate::utils::hash_secret_token(presented_token);
+    let digest_match: bool = stored_as_token
+        .as_bytes()
+        .ct_eq(presented_digest.as_bytes())
+        .into();
+    if presented_token.starts_with(crate::utils::SECRET_TOKEN_HASH_PREFIX) {
+        digest_match
+    } else {
+        let legacy_match: bool = stored_as_token
+            .as_bytes()
+            .ct_eq(presented_token.as_bytes())
+            .into();
+        digest_match | legacy_match
+    }
+}
+
 pub async fn find_from_token(token: &str) -> AppResult<Option<RegistrationInfo>> {
-    // Constant-time comparison so we don't leak `as_token` bytes via
-    // response timing. The same pattern is used in `hoops/auth.rs`.
+    // Constant-time comparison against both the SHA-256 digest and (when the
+    // presented token is not `"sha256:..."`) legacy/file-backed plaintext tokens.
     Ok(all()
         .await?
         .values()
-        .find(|info| {
-            info.registration
-                .as_token
-                .as_bytes()
-                .ct_eq(token.as_bytes())
-                .into()
-        })
+        .find(|info| as_token_matches(&info.registration.as_token, token))
         .cloned())
 }
 
@@ -373,6 +384,16 @@ pub(crate) async fn send_request(
 /// which current bridges (mautrix among them) read exclusively. The legacy
 /// `access_token` query parameter is kept for older appservices.
 fn authorize_request(request: &mut reqwest::Request, hs_token: &str) -> AppResult<()> {
+    if request
+        .headers()
+        .contains_key(reqwest::header::AUTHORIZATION)
+    {
+        request
+            .url_mut()
+            .query_pairs_mut()
+            .append_pair("access_token", hs_token);
+        return Ok(());
+    }
     let mut authorization =
         reqwest::header::HeaderValue::from_str(&format!("Bearer {hs_token}"))
             .map_err(|_| AppError::public("Invalid application-service credential"))?;

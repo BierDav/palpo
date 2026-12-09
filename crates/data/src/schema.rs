@@ -567,6 +567,21 @@ diesel::table! {
     use diesel::sql_types::*;
     use crate::full_text_search::*;
 
+    outgoing_destination_leases (destination_key) {
+        destination_key -> Text,
+        owner_id -> Text,
+        lease_token -> Text,
+        lease_until -> Int8,
+        retry_count -> Int4,
+        last_failed_at -> Nullable<Int8>,
+        updated_at -> Int8,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use crate::full_text_search::*;
+
     outgoing_edu_cursors (server_id) {
         server_id -> Text,
         edu_sn -> Int8,
@@ -805,6 +820,18 @@ diesel::table! {
         state_frame_id -> Nullable<Int8>,
         has_auth_chain_index -> Bool,
         disabled -> Bool,
+        created_at -> Int8,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use crate::full_text_search::*;
+
+    server_local_keypairs (server_id) {
+        server_id -> Text,
+        version -> Text,
+        document -> Text,
         created_at -> Int8,
     }
 }
@@ -1335,6 +1362,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     media_metadatas,
     media_thumbnails,
     media_url_previews,
+    outgoing_destination_leases,
     outgoing_edu_cursors,
     outgoing_requests,
     presence_recipient_sets,
@@ -1355,6 +1383,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     room_users,
     rooms,
     sliding_sync_connections,
+    server_local_keypairs,
     server_signing_keys,
     stats_monthly_active_users,
     stats_room_currents,
