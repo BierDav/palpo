@@ -3,24 +3,22 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use diesel::prelude::*;
-use diesel::sql_types::{Array, BigInt, Bool, Nullable, Text};
 use horme::RunQueryDsl;
-use indexmap::IndexMap;
+use lru_cache::LruCache;
 
 use crate::core::device::DeviceLists;
 use crate::core::events::StateEventType;
 use crate::core::events::room::member::{MembershipState, RoomMemberEventContent};
-use crate::core::{OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, Seqnum, UserId};
+use crate::core::{OwnedEventId, OwnedRoomId, OwnedUserId, Seqnum, UserId};
 use crate::data::schema::*;
 use crate::{AppResult, MatrixError, room};
 
 #[cfg(test)]
+mod batch_tests;
+#[cfg(test)]
 mod regression;
 #[cfg(test)]
 pub(crate) use regression::assert_large_custom_state_is_not_resolved;
-
-const FRAME_CACHE_SHARDS: usize = 16;
-const FRAME_CACHE_SHARD_CAPACITY: usize = 256;
 
 #[derive(Default)]
 struct Sharing {
@@ -36,63 +34,137 @@ struct MemberPoint {
     event_sn: Seqnum,
 }
 
-#[derive(Clone)]
-struct ImmutableFrameSharing {
+/// Joined members of one published state frame. Frames, their member
+/// pointers and member event bodies are immutable, so the decoded form is
+/// shared by every request and both endpoints of a window.
+struct FrameMembers {
     joined: Arc<BTreeMap<OwnedUserId, MemberPoint>>,
     encrypted: bool,
 }
 
-static IMMUTABLE_FRAME_CACHE: LazyLock<
-    [Mutex<IndexMap<i64, ImmutableFrameSharing>>; FRAME_CACHE_SHARDS],
-> = LazyLock::new(|| {
-    std::array::from_fn(|_| Mutex::new(IndexMap::with_capacity(FRAME_CACHE_SHARD_CAPACITY)))
-});
+/// Bounded by frames and by the total number of decoded member pointers.
+/// A 567-room account needs ~570 frames and ~6,600 pointers per window.
+const FRAME_CACHE_FRAMES: usize = 8_192;
+const FRAME_CACHE_MEMBERS: usize = 250_000;
 
-fn frame_cache_shard(frame_id: i64) -> &'static Mutex<IndexMap<i64, ImmutableFrameSharing>> {
-    let index = (frame_id as u64 as usize) & (FRAME_CACHE_SHARDS - 1);
-    &IMMUTABLE_FRAME_CACHE[index]
+struct FrameCache {
+    frames: LruCache<i64, Arc<FrameMembers>>,
+    members: usize,
 }
 
-fn get_cached_frame(frame_id: i64) -> Option<ImmutableFrameSharing> {
-    let mut shard = frame_cache_shard(frame_id).lock().unwrap();
-    let (idx, _, value) = shard.get_full(&frame_id)?;
-    let cloned = value.clone();
-    let last = shard.len() - 1;
-    if idx != last {
-        shard.move_index(idx, last);
+impl FrameCache {
+    fn get(&mut self, frame: i64) -> Option<Arc<FrameMembers>> {
+        self.frames.get_mut(&frame).cloned()
     }
-    Some(cloned)
-}
 
-fn insert_cached_frame(frame_id: i64, value: ImmutableFrameSharing) {
-    let mut shard = frame_cache_shard(frame_id).lock().unwrap();
-    if let Some((idx, _, existing)) = shard.get_full_mut(&frame_id) {
-        *existing = value;
-        let last = shard.len() - 1;
-        if idx != last {
-            shard.move_index(idx, last);
+    fn insert(&mut self, frame: i64, members: Arc<FrameMembers>) {
+        let weight = members.joined.len() + 1;
+        if weight > FRAME_CACHE_MEMBERS {
+            return;
         }
-        return;
+        if let Some(old) = self.frames.remove(&frame) {
+            self.members -= old.joined.len() + 1;
+        }
+        while self.frames.len() >= FRAME_CACHE_FRAMES || self.members + weight > FRAME_CACHE_MEMBERS
+        {
+            let Some((_, old)) = self.frames.remove_lru() else {
+                break;
+            };
+            self.members -= old.joined.len() + 1;
+        }
+        self.members += weight;
+        self.frames.insert(frame, members);
     }
-    if shard.len() >= FRAME_CACHE_SHARD_CAPACITY {
-        shard.shift_remove_index(0);
-    }
-    shard.insert(frame_id, value);
 }
+
+static FRAME_CACHE: LazyLock<Mutex<FrameCache>> = LazyLock::new(|| {
+    Mutex::new(FrameCache {
+        // Eviction is explicit above; the extra slot keeps insert from
+        // silently dropping an entry without adjusting the member weight.
+        frames: LruCache::new(FRAME_CACHE_FRAMES + 1),
+        members: 0,
+    })
+});
 
 #[cfg(test)]
 pub(crate) fn clear_frame_cache_for_tests() {
-    for shard in IMMUTABLE_FRAME_CACHE.iter() {
-        shard.lock().unwrap().clear();
-    }
+    let mut cache = FRAME_CACHE.lock().unwrap();
+    cache.frames.clear();
+    cache.members = 0;
 }
 
 #[cfg(test)]
 pub(crate) fn cached_frame_count_for_tests() -> usize {
-    IMMUTABLE_FRAME_CACHE
-        .iter()
-        .map(|shard| shard.lock().unwrap().len())
-        .sum()
+    FRAME_CACHE.lock().unwrap().frames.len()
+}
+
+/// The newest publication frame of one candidate room before each endpoint.
+struct RoomFrames {
+    room_id: OwnedRoomId,
+    before: Option<i64>,
+    after: Option<i64>,
+}
+
+/// Locate the frames of every room the user was ever in, at both endpoints,
+/// in one statement. Each side is a top-one probe of
+/// `event_points_room_live_publication`, matching the former per-room
+/// `live_published_sn < boundary ORDER BY live_published_sn DESC` lookup.
+const BOUNDARY_FRAMES_QUERY: &str = "\
+    SELECT r.room_id, \
+        b.live_published_sn AS before_sn, b.live_published_frame_id AS before_frame, \
+        a.live_published_sn AS after_sn, a.live_published_frame_id AS after_frame \
+    FROM (SELECT DISTINCT room_id FROM room_users WHERE user_id = $1) AS r \
+    LEFT JOIN LATERAL ( \
+        SELECT p.live_published_sn, p.live_published_frame_id FROM event_points AS p \
+        WHERE p.room_id = r.room_id AND p.live_published_sn IS NOT NULL \
+          AND p.live_published_sn < $2 \
+        ORDER BY p.live_published_sn DESC LIMIT 1 \
+    ) AS b ON TRUE \
+    LEFT JOIN LATERAL ( \
+        SELECT p.live_published_sn, p.live_published_frame_id FROM event_points AS p \
+        WHERE p.room_id = r.room_id AND p.live_published_sn IS NOT NULL \
+          AND p.live_published_sn < $3 \
+        ORDER BY p.live_published_sn DESC LIMIT 1 \
+    ) AS a ON TRUE";
+
+async fn boundary_frames(user: &UserId, from: Seqnum, to: Seqnum) -> AppResult<Vec<RoomFrames>> {
+    use diesel::sql_types::{BigInt, Nullable, Text};
+
+    #[derive(QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = Text)]
+        room_id: OwnedRoomId,
+        #[diesel(sql_type = Nullable<BigInt>)]
+        before_sn: Option<Seqnum>,
+        #[diesel(sql_type = Nullable<BigInt>)]
+        before_frame: Option<i64>,
+        #[diesel(sql_type = Nullable<BigInt>)]
+        after_sn: Option<Seqnum>,
+        #[diesel(sql_type = Nullable<BigInt>)]
+        after_frame: Option<i64>,
+    }
+    // Membership rows are retained on leave and forget. They locate candidate
+    // rooms only: authorization comes from the immutable published frame.
+    let rows = diesel::sql_query(BOUNDARY_FRAMES_QUERY)
+        .bind::<Text, _>(user.as_str())
+        .bind::<BigInt, _>(from)
+        .bind::<BigInt, _>(to)
+        .load::<Row>(&mut crate::data::db())
+        .await?;
+    let frame = |sn: Option<Seqnum>, frame: Option<i64>| match (sn, frame) {
+        (None, _) => Ok(None),
+        (Some(_), Some(frame)) => Ok(Some(frame)),
+        (Some(_), None) => Err(MatrixError::unknown("published state frame missing")),
+    };
+    rows.into_iter()
+        .map(|row| {
+            Ok(RoomFrames {
+                before: frame(row.before_sn, row.before_frame)?,
+                after: frame(row.after_sn, row.after_frame)?,
+                room_id: row.room_id,
+            })
+        })
+        .collect()
 }
 
 async fn joined_period(
@@ -109,12 +181,9 @@ async fn joined_period(
     Ok(period)
 }
 
-async fn load_or_cache_frame_sharing(
-    room_id: &RoomId,
-    frame: i64,
-) -> AppResult<ImmutableFrameSharing> {
-    if let Some(cached) = get_cached_frame(frame) {
-        return Ok(cached);
+async fn frame_members(room_id: &OwnedRoomId, frame: i64) -> AppResult<Arc<FrameMembers>> {
+    if let Some(members) = FRAME_CACHE.lock().unwrap().get(frame) {
+        return Ok(members);
     }
     // Decode field/event sequence numbers without resolving event IDs.
     // get_full_state_ids calls CompressedEvent::split for every entry,
@@ -132,7 +201,8 @@ async fn load_or_cache_frame_sharing(
     let mut joined = BTreeMap::new();
     let mut encrypted = false;
     // Restrict field metadata before loading event bodies: unrelated
-    // custom state never adds PDU reads.
+    // custom state never adds PDU reads. Batch bodies; failures are never
+    // cached, so a missing selected member keeps failing closed.
     for ids in field_ids.chunks(1_000) {
         let fields = room_state_fields::table
             .filter(room_state_fields::id.eq_any(ids))
@@ -179,185 +249,90 @@ async fn load_or_cache_frame_sharing(
             let content: RoomMemberEventContent = serde_json::from_value(body["content"].clone())?;
             if content.membership == MembershipState::Join {
                 let member = UserId::parse(&members[&event_sn])?;
-                let point = MemberPoint { event_id, event_sn };
-                joined.insert(member, point);
+                joined.insert(member, MemberPoint { event_id, event_sn });
             }
         }
     }
-    let resolved = ImmutableFrameSharing {
+    let members = Arc::new(FrameMembers {
         joined: Arc::new(joined),
         encrypted,
-    };
-    insert_cached_frame(frame, resolved.clone());
-    Ok(resolved)
+    });
+    FRAME_CACHE
+        .lock()
+        .unwrap()
+        .insert(frame, Arc::clone(&members));
+    Ok(members)
 }
 
-#[derive(QueryableByName)]
-struct WindowPublishedFrameRow {
-    #[diesel(sql_type = BigInt)]
-    idx: i64,
-    #[diesel(sql_type = Nullable<Bool>)]
-    has_before: Option<bool>,
-    #[diesel(sql_type = Nullable<BigInt>)]
-    before_frame_id: Option<i64>,
-    #[diesel(sql_type = Nullable<Bool>)]
-    has_after: Option<bool>,
-    #[diesel(sql_type = Nullable<BigInt>)]
-    after_frame_id: Option<i64>,
-}
-
-struct RoomWindowFrames {
-    room_id: OwnedRoomId,
-    before: Option<Option<i64>>,
-    after: Option<Option<i64>>,
-}
-
-async fn load_window_published_frames(
-    rooms: &[OwnedRoomId],
-    from: Seqnum,
-    to: Seqnum,
-) -> AppResult<Vec<RoomWindowFrames>> {
-    let mut resolved = Vec::new();
-    for chunk in rooms.chunks(1_000) {
-        let room_ids: Vec<&str> = chunk
-            .iter()
-            .map(AsRef::as_ref)
-            .map(RoomId::as_str)
-            .collect();
-        let rows = diesel::sql_query(
-            "SELECT (r.ord - 1)::bigint AS idx, \
-                    b.found AS has_before, \
-                    b.live_published_frame_id AS before_frame_id, \
-                    a.found AS has_after, \
-                    a.live_published_frame_id AS after_frame_id \
-             FROM unnest($1::text[]) WITH ORDINALITY AS r(room_id, ord) \
-             LEFT JOIN LATERAL ( \
-                 SELECT true AS found, live_published_frame_id \
-                 FROM event_points \
-                 WHERE event_points.room_id = r.room_id \
-                   AND event_points.live_published_sn < $2 \
-                 ORDER BY event_points.live_published_sn DESC \
-                 LIMIT 1 \
-             ) AS b ON true \
-             LEFT JOIN LATERAL ( \
-                 SELECT true AS found, live_published_frame_id \
-                 FROM event_points \
-                 WHERE event_points.room_id = r.room_id \
-                   AND event_points.live_published_sn < $3 \
-                 ORDER BY event_points.live_published_sn DESC \
-                 LIMIT 1 \
-             ) AS a ON true \
-             WHERE b.found IS TRUE OR a.found IS TRUE \
-             ORDER BY r.ord",
-        )
-        .bind::<Array<Text>, _>(&room_ids)
-        .bind::<BigInt, _>(from)
-        .bind::<BigInt, _>(to)
-        .load::<WindowPublishedFrameRow>(&mut crate::data::db())
-        .await?;
-        for row in rows {
-            let room_id = chunk[row.idx as usize].clone();
-            resolved.push(RoomWindowFrames {
-                room_id,
-                before: (row.has_before == Some(true)).then_some(row.before_frame_id),
-                after: (row.has_after == Some(true)).then_some(row.after_frame_id),
-            });
+/// Decode each distinct frame once per request; repeated windows hit the
+/// process-wide cache and issue no per-room queries.
+async fn load_frames(rooms: &[RoomFrames]) -> AppResult<HashMap<i64, Arc<FrameMembers>>> {
+    let mut frames = HashMap::new();
+    for room in rooms {
+        for frame in [room.before, room.after].into_iter().flatten() {
+            if let std::collections::hash_map::Entry::Vacant(entry) = frames.entry(frame) {
+                entry.insert(frame_members(&room.room_id, frame).await?);
+            }
         }
     }
-    Ok(resolved)
+    Ok(frames)
 }
 
-async fn apply_frame_to_sharing(
+async fn sharing_at(
     user: &UserId,
-    room_id: &OwnedRoomId,
-    frame_sharing: &ImmutableFrameSharing,
+    rooms: impl Iterator<Item = (&OwnedRoomId, Option<i64>)>,
+    frames: &HashMap<i64, Arc<FrameMembers>>,
     join_periods: &mut HashMap<OwnedEventId, Seqnum>,
-    sharing: &mut Sharing,
-) -> AppResult<()> {
-    if let Some(caller_point) = frame_sharing.joined.get(user) {
-        // A profile-only member update retains the same joined period; leave+rejoin
-        // starts a new one even if both endpoints contain this same room.
-        let period = joined_period(user, caller_point, join_periods).await?;
+) -> AppResult<Sharing> {
+    let mut sharing = Sharing::default();
+    for (room_id, frame) in rooms {
+        let Some(frame) = frame else { continue };
+        let members = &frames[&frame];
+        let Some(point) = members.joined.get(user) else {
+            continue;
+        };
+        // A profile-only member update retains the same joined period;
+        // leave+rejoin starts a new one even if both endpoints contain this
+        // same room.
+        let period = joined_period(user, point, join_periods).await?;
         sharing.joined_rooms.insert(room_id.clone(), period);
         sharing
             .room_members
-            .insert(room_id.clone(), Arc::clone(&frame_sharing.joined));
-        sharing.all.extend(frame_sharing.joined.keys().cloned());
-        if frame_sharing.encrypted {
+            .insert(room_id.clone(), Arc::clone(&members.joined));
+        sharing.all.extend(members.joined.keys().cloned());
+        if members.encrypted {
             sharing.encrypted_rooms.insert(room_id.clone());
-            sharing
-                .encrypted
-                .extend(frame_sharing.joined.keys().cloned());
+            sharing.encrypted.extend(members.joined.keys().cloned());
         }
     }
-    Ok(())
+    sharing.all.remove(user);
+    sharing.encrypted.remove(user);
+    Ok(sharing)
 }
 
-async fn build_window_sharing(
+/// Device and key updates in `[from, to)` by peers sharing a room at `to`,
+/// and by the user's own devices.
+async fn key_changes(
     user: &UserId,
+    after: &Sharing,
     from: Seqnum,
     to: Seqnum,
-    join_periods: &mut HashMap<OwnedEventId, Seqnum>,
-) -> AppResult<(Sharing, Sharing)> {
-    // Membership rows are retained on leave and forget. They locate candidate
-    // rooms only: authorization comes from the immutable published frame.
-    let rooms = room_users::table
-        .filter(room_users::user_id.eq(user))
-        .select(room_users::room_id)
-        .distinct()
-        .load::<OwnedRoomId>(&mut crate::data::db())
-        .await?;
-    let window_frames = load_window_published_frames(&rooms, from, to).await?;
-    let mut local_frames: HashMap<i64, ImmutableFrameSharing> = HashMap::new();
-    let mut before = Sharing::default();
-    for entry in &window_frames {
-        let Some(frame) = entry.before else { continue };
-        let frame = frame.ok_or_else(|| MatrixError::unknown("published state frame missing"))?;
-        let frame_sharing = match local_frames.get(&frame) {
-            Some(cached) => cached.clone(),
-            None => {
-                let loaded = load_or_cache_frame_sharing(&entry.room_id, frame).await?;
-                local_frames.insert(frame, loaded.clone());
-                loaded
-            }
-        };
-        apply_frame_to_sharing(
-            user,
-            &entry.room_id,
-            &frame_sharing,
-            join_periods,
-            &mut before,
-        )
-        .await?;
-    }
-    before.all.remove(user);
-    before.encrypted.remove(user);
-
-    let mut after = Sharing::default();
-    for entry in &window_frames {
-        let Some(frame) = entry.after else { continue };
-        let frame = frame.ok_or_else(|| MatrixError::unknown("published state frame missing"))?;
-        let frame_sharing = match local_frames.get(&frame) {
-            Some(cached) => cached.clone(),
-            None => {
-                let loaded = load_or_cache_frame_sharing(&entry.room_id, frame).await?;
-                local_frames.insert(frame, loaded.clone());
-                loaded
-            }
-        };
-        apply_frame_to_sharing(
-            user,
-            &entry.room_id,
-            &frame_sharing,
-            join_periods,
-            &mut after,
-        )
-        .await?;
-    }
-    after.all.remove(user);
-    after.encrypted.remove(user);
-
-    Ok((before, after))
+) -> AppResult<BTreeSet<OwnedUserId>> {
+    let candidates: Vec<_> = after
+        .all
+        .iter()
+        .cloned()
+        .chain(std::iter::once(user.to_owned()))
+        .collect();
+    // Device key updates are relevant in plaintext shared rooms too. A
+    // user's own devices remain tracked independently of room membership.
+    Ok(
+        crate::data::user::key::keys_changed_in_window(&candidates, from, to)
+            .await?
+            .into_iter()
+            .filter(|changed| changed == user || after.all.contains(changed))
+            .collect(),
+    )
 }
 
 /// `from` and `to` are next-sync positions: changes occupy [from, to).
@@ -369,8 +344,35 @@ pub(crate) async fn changes(user: &UserId, from: Seqnum, to: Seqnum) -> AppResul
     if from == to {
         return Ok(DeviceLists::default());
     }
+    let rooms = boundary_frames(user, from, to).await?;
+    let frames = load_frames(&rooms).await?;
     let mut join_periods = HashMap::new();
-    let (before, after) = build_window_sharing(user, from, to, &mut join_periods).await?;
+    let after = sharing_at(
+        user,
+        rooms.iter().map(|room| (&room.room_id, room.after)),
+        &frames,
+        &mut join_periods,
+    )
+    .await?;
+    // Ordinary polls publish no state in any of the user's rooms. Identical
+    // frames give identical sharing, members and joined periods at both
+    // endpoints, so only device and key updates can be reported.
+    if rooms.iter().all(|room| room.before == room.after) {
+        return Ok(DeviceLists {
+            changed: key_changes(user, &after, from, to)
+                .await?
+                .into_iter()
+                .collect(),
+            left: Vec::new(),
+        });
+    }
+    let before = sharing_at(
+        user,
+        rooms.iter().map(|room| (&room.room_id, room.before)),
+        &frames,
+        &mut join_periods,
+    )
+    .await?;
     // Preserve the existing sync notification for newly shared plaintext
     // peers too. Enabling encryption in an existing room starts E2EE tracking
     // even when the users already shared that plaintext room.
@@ -432,21 +434,7 @@ pub(crate) async fn changes(user: &UserId, from: Seqnum, to: Seqnum) -> AppResul
     {
         changed.insert(user.to_owned());
     }
-    let candidates: Vec<_> = after
-        .all
-        .iter()
-        .cloned()
-        .chain(std::iter::once(user.to_owned()))
-        .collect();
-    for changed_user in
-        crate::data::user::key::keys_changed_in_window(&candidates, from, to).await?
-    {
-        // Device key updates are relevant in plaintext shared rooms too. A
-        // user's own devices remain tracked independently of room membership.
-        if changed_user == user || after.all.contains(&changed_user) {
-            changed.insert(changed_user);
-        }
-    }
+    changed.extend(key_changes(user, &after, from, to).await?);
     let mut left: BTreeSet<_> = before
         .encrypted
         .difference(&after.encrypted)

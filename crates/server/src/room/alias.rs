@@ -129,8 +129,10 @@ pub(crate) async fn resolve_appservice_alias(room_alias: &RoomAliasId) -> AppRes
                 }
                 Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND => {
                     debug!(
-                        "Appservice {} did not claim alias {}",
-                        appservice.registration.id, room_alias
+                        "Appservice {} did not claim alias {} (HTTP {})",
+                        appservice.registration.id,
+                        room_alias,
+                        response.status()
                     );
                 }
                 Ok(response) => {

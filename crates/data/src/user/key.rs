@@ -1102,6 +1102,11 @@ pub async fn lock_key_change_stream(
     Ok(())
 }
 
+/// [`lock_key_change_snapshot`] for [`crate::stream_lock::locked_stream_sn`].
+pub fn key_change_snapshot_lock() -> crate::stream_lock::StreamLock {
+    crate::stream_lock::StreamLock::Exclusive(KEY_CHANGE_STREAM_LOCK)
+}
+
 /// Snapshot lock, taken after presence/profile/live/inbox locks. Key publishers
 /// never acquire those locks while holding this stream lock.
 pub async fn lock_key_change_snapshot(

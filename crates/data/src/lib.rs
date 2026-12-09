@@ -24,6 +24,8 @@ pub mod misc;
 pub mod room;
 pub mod schema;
 pub mod sending;
+pub mod stream_lock;
+pub mod sync_watch;
 pub mod telemetry;
 pub mod user;
 
