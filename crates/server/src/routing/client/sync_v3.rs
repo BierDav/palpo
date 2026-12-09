@@ -64,7 +64,7 @@ pub(super) async fn sync_events_v3(
     let watch_baseline = if args.timeout.unwrap_or(Duration::ZERO).is_zero() {
         None
     } else {
-        Some(crate::watcher::Watcher::new(sender_id, device_id, false).await?)
+        Some(crate::watcher::load_watch_snapshot(sender_id, device_id, false).await?)
     };
     let mut body = crate::sync_v3::sync_events(sender_id, device_id, &args).await?;
 
@@ -85,7 +85,7 @@ pub(super) async fn sync_events_v3(
             device_id,
             false,
             None,
-            watch_baseline,
+            &watch_baseline,
         )
         .await?
         {

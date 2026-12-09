@@ -1,12 +1,316 @@
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use diesel_async::{AsyncConnection, SimpleAsyncConnection};
+use futures_util::StreamExt;
 use horme::RunQueryDsl;
 
 use crate::AppResult;
 use crate::core::Seqnum;
 use crate::core::identifiers::*;
 
-#[derive(Debug, Clone, diesel::QueryableByName)]
+const SYNC_WAKEUP_CHANNEL: &str = "palpo_sync_wakeup";
+const HEALTHY_FALLBACK_INTERVAL: Duration = Duration::from_secs(20);
+const UNHEALTHY_FALLBACK_INTERVAL: Duration = Duration::from_secs(3);
+const DEFAULT_MAX_WATCH_DURATION: Duration = Duration::from_secs(30);
+/// Coalesce bursts of PostgreSQL `NOTIFY` events into a single local wakeup so
+/// concurrent writes across active rooms do not trigger a per-write thundering
+/// herd of `load_watch_snapshot` queries.
+const WAKEUP_COALESCE_WINDOW: Duration = Duration::from_millis(50);
+/// Initial cooldown applied after a spurious wakeup (a `NOTIFY` from an unrelated
+/// room or user) so idle `/sync` long-pollers do not hammer the query pool on
+/// every unrelated server-wide write.
+const SPURIOUS_WAKEUP_COOLDOWN_INITIAL: Duration = Duration::from_millis(200);
+/// Upper bound for exponential backoff across consecutive spurious wakeups.
+const SPURIOUS_WAKEUP_COOLDOWN_MAX: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct WakeupState {
+    general: u64,
+    profile: u64,
+}
+
+impl WakeupState {
+    fn has_relevant_change(self, previous: Self, profile_updates: bool) -> bool {
+        self.general != previous.general || (profile_updates && self.profile != previous.profile)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WakeupScope {
+    General,
+    ProfileOnly,
+}
+
+impl WakeupScope {
+    fn from_payload(payload: &str) -> Self {
+        if payload == "user_profile_changes" {
+            Self::ProfileOnly
+        } else {
+            Self::General
+        }
+    }
+
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::ProfileOnly, Self::ProfileOnly) => Self::ProfileOnly,
+            _ => Self::General,
+        }
+    }
+}
+
+fn next_spurious_cooldown(current: Option<Duration>) -> Duration {
+    match current {
+        None => SPURIOUS_WAKEUP_COOLDOWN_INITIAL,
+        Some(prev) => prev.saturating_mul(2).min(SPURIOUS_WAKEUP_COOLDOWN_MAX),
+    }
+}
+
+static LISTENER_STARTED: AtomicBool = AtomicBool::new(false);
+static LISTENER_HEALTHY: AtomicBool = AtomicBool::new(false);
+static GENERAL_WAKEUP_GENERATION: AtomicU64 = AtomicU64::new(0);
+static PROFILE_WAKEUP_GENERATION: AtomicU64 = AtomicU64::new(0);
+static WAKEUP_TX: LazyLock<tokio::sync::watch::Sender<WakeupState>> = LazyLock::new(|| {
+    let (tx, _rx) = tokio::sync::watch::channel(WakeupState::default());
+    tx
+});
+
+fn notify_scoped_wakeup(scope: WakeupScope) {
+    let state = match scope {
+        WakeupScope::General => {
+            let general = GENERAL_WAKEUP_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+            let profile = PROFILE_WAKEUP_GENERATION.load(Ordering::Acquire);
+            WakeupState { general, profile }
+        }
+        WakeupScope::ProfileOnly => {
+            let general = GENERAL_WAKEUP_GENERATION.load(Ordering::Acquire);
+            let profile = PROFILE_WAKEUP_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+            WakeupState { general, profile }
+        }
+    };
+    WAKEUP_TX.send_replace(state);
+}
+
+/// Trigger an immediate local wakeup for all active `/sync` long-poll waiters.
+pub(crate) fn notify_local_wakeup() {
+    notify_scoped_wakeup(WakeupScope::General);
+}
+
+pub(crate) fn is_listener_healthy() -> bool {
+    LISTENER_HEALTHY.load(Ordering::Acquire)
+}
+
+fn subscribe_wakeup() -> tokio::sync::watch::Receiver<WakeupState> {
+    let mut rx = WAKEUP_TX.subscribe();
+    rx.borrow_and_update();
+    rx
+}
+
+fn listener_database_url() -> Option<String> {
+    if let Some(conf) = crate::config::CONFIG.get() {
+        let db_conf = conf.db.clone().into_data_db_config();
+        if !db_conf.url.is_empty()
+            && let Ok(url) = crate::data::connection_url(&db_conf, &db_conf.url)
+        {
+            return Some(url);
+        }
+    }
+    if let Ok(url) = std::env::var("PALPO_TEST_DATABASE_URL")
+        && !url.is_empty()
+    {
+        let db_conf = crate::data::DbConfig {
+            url: url.clone(),
+            pool_size: 2,
+            coordination_pool_size: None,
+            tcp_timeout: 10_000,
+            connection_timeout: 5_000,
+            statement_timeout: 5_000,
+            enforce_tls: false,
+        };
+        if let Ok(parsed) = crate::data::connection_url(&db_conf, &url) {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+pub(crate) fn ensure_listener_started() {
+    if crate::SHUTDOWN.load(Ordering::Acquire) || crate::data::DIESEL_POOL.get().is_none() {
+        return;
+    }
+    if LISTENER_STARTED.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(db_url) = listener_database_url() else {
+        return;
+    };
+    if LISTENER_STARTED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        tokio::spawn(run_wakeup_listener(db_url));
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ListenerExit {
+    Shutdown,
+    Reconnect,
+}
+
+async fn drive_wakeup_stream<S, T, E, P, F>(
+    mut stream: S,
+    coalesce_window: Duration,
+    mut scope_of: P,
+    mut on_wakeup: F,
+) -> ListenerExit
+where
+    S: futures_util::Stream<Item = Result<T, E>> + Unpin,
+    E: std::fmt::Display,
+    P: FnMut(&T) -> WakeupScope,
+    F: FnMut(WakeupScope),
+{
+    let mut pending: Option<(tokio::time::Instant, WakeupScope)> = None;
+
+    loop {
+        if crate::SHUTDOWN.load(Ordering::Acquire) {
+            return ListenerExit::Shutdown;
+        }
+
+        if let Some((deadline, pending_scope)) = pending {
+            tokio::select! {
+                _ = crate::ROTATE.watch() => {
+                    if crate::SHUTDOWN.load(Ordering::Acquire) {
+                        return ListenerExit::Shutdown;
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    pending = None;
+                    on_wakeup(pending_scope);
+                }
+                item = stream.next() => {
+                    match item {
+                        Some(Ok(notification)) => {
+                            // Additional notifications within the bounded coalesce window are
+                            // absorbed into the pending wakeup so latency stays <= coalesce_window.
+                            let merged = pending_scope.merge(scope_of(&notification));
+                            pending = Some((deadline, merged));
+                        }
+                        Some(Err(error)) => {
+                            on_wakeup(pending_scope);
+                            tracing::warn!(
+                                %error,
+                                "PostgreSQL sync wakeup listener stream error; reconnecting"
+                            );
+                            return ListenerExit::Reconnect;
+                        }
+                        None => {
+                            on_wakeup(pending_scope);
+                            tracing::warn!(
+                                "PostgreSQL sync wakeup listener connection closed; reconnecting"
+                            );
+                            return ListenerExit::Reconnect;
+                        }
+                    }
+                }
+            }
+        } else {
+            tokio::select! {
+                _ = crate::ROTATE.watch() => {
+                    if crate::SHUTDOWN.load(Ordering::Acquire) {
+                        return ListenerExit::Shutdown;
+                    }
+                }
+                item = stream.next() => {
+                    match item {
+                        Some(Ok(notification)) => {
+                            let scope = scope_of(&notification);
+                            if coalesce_window.is_zero() {
+                                on_wakeup(scope);
+                            } else {
+                                pending =
+                                    Some((tokio::time::Instant::now() + coalesce_window, scope));
+                            }
+                        }
+                        Some(Err(error)) => {
+                            tracing::warn!(
+                                %error,
+                                "PostgreSQL sync wakeup listener stream error; reconnecting"
+                            );
+                            return ListenerExit::Reconnect;
+                        }
+                        None => {
+                            tracing::warn!(
+                                "PostgreSQL sync wakeup listener connection closed; reconnecting"
+                            );
+                            return ListenerExit::Reconnect;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn run_wakeup_listener(db_url: String) {
+    let listen_sql = format!("LISTEN {SYNC_WAKEUP_CHANNEL}");
+    let mut backoff = Duration::from_millis(200);
+
+    while !crate::SHUTDOWN.load(Ordering::Acquire) {
+        match diesel_async::AsyncPgConnection::establish(&db_url).await {
+            Ok(mut conn) => {
+                if let Err(error) = conn.batch_execute(&listen_sql).await {
+                    LISTENER_HEALTHY.store(false, Ordering::Release);
+                    tracing::warn!(%error, "failed to LISTEN on PostgreSQL sync wakeup channel");
+                } else {
+                    backoff = Duration::from_millis(200);
+                    LISTENER_HEALTHY.store(true, Ordering::Release);
+                    // Catch up any commits that landed before LISTEN became active.
+                    notify_local_wakeup();
+
+                    let stream = std::pin::pin!(conn.notifications_stream());
+                    let exit = drive_wakeup_stream(
+                        stream,
+                        WAKEUP_COALESCE_WINDOW,
+                        |notification| WakeupScope::from_payload(&notification.payload),
+                        notify_scoped_wakeup,
+                    )
+                    .await;
+                    LISTENER_HEALTHY.store(false, Ordering::Release);
+                    if exit == ListenerExit::Shutdown {
+                        return;
+                    }
+                }
+            }
+            Err(error) => {
+                LISTENER_HEALTHY.store(false, Ordering::Release);
+                tracing::warn!(
+                    %error,
+                    "failed to connect PostgreSQL sync wakeup listener; retrying"
+                );
+            }
+        }
+
+        if crate::SHUTDOWN.load(Ordering::Acquire) {
+            LISTENER_HEALTHY.store(false, Ordering::Release);
+            return;
+        }
+        tokio::select! {
+            _ = crate::ROTATE.watch() => {
+                if crate::SHUTDOWN.load(Ordering::Acquire) {
+                    LISTENER_HEALTHY.store(false, Ordering::Release);
+                    return;
+                }
+            }
+            _ = tokio::time::sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(Duration::from_secs(5));
+    }
+    LISTENER_HEALTHY.store(false, Ordering::Release);
+}
+
+#[derive(Debug, diesel::QueryableByName)]
 pub(crate) struct WatchSnapshot {
     #[diesel(sql_type = diesel::sql_types::BigInt)]
     typing_sn: i64,
@@ -141,9 +445,8 @@ fn profile_change_is_ready(
     profile_updates && profile_after_sn.is_some_and(|after_sn| latest_change_sn >= after_sn)
 }
 
-/// Watch from an already captured baseline (used by stream regressions).
-/// Returns whether an update arrived; `false` on shutdown or after 30 seconds.
-#[cfg(test)]
+/// The baseline must be captured before reading the response, so a write during
+/// response construction cannot disappear into a newly registered watch.
 pub(crate) async fn watch_from(
     user_id: &UserId,
     device_id: &DeviceId,
@@ -151,92 +454,149 @@ pub(crate) async fn watch_from(
     profile_after_sn: Option<Seqnum>,
     baseline: WatchSnapshot,
 ) -> AppResult<bool> {
-    Watcher {
-        baseline,
-        updates: crate::data::sync_watch::subscribe(),
-    }
-    .watch(user_id, device_id, profile_updates, profile_after_sn)
+    watch_from_ref(
+        user_id,
+        device_id,
+        profile_updates,
+        profile_after_sn,
+        &baseline,
+    )
     .await
 }
 
-/// Capture before building the first sync response, so a write between that
-/// response and the long poll cannot become an unnoticed part of the baseline.
-pub struct Watcher {
-    baseline: WatchSnapshot,
-    updates: tokio::sync::watch::Receiver<()>,
-}
-
-impl Watcher {
-    pub async fn new(
-        user_id: &UserId,
-        device_id: &DeviceId,
-        profile_updates: bool,
-    ) -> AppResult<Self> {
-        // Subscribe before reading: notifications during the query stay pending.
-        let updates = crate::data::sync_watch::subscribe();
-        let baseline = load_watch_snapshot(user_id, device_id, profile_updates).await?;
-        Ok(Self { baseline, updates })
+async fn watch_from_ref(
+    user_id: &UserId,
+    device_id: &DeviceId,
+    profile_updates: bool,
+    profile_after_sn: Option<Seqnum>,
+    baseline: &WatchSnapshot,
+) -> AppResult<bool> {
+    if profile_change_is_ready(profile_updates, profile_after_sn, baseline.profile_sn) {
+        return Ok(true);
+    }
+    if crate::SHUTDOWN.load(Ordering::Acquire) {
+        return Ok(false);
     }
 
-    /// Waits for an update since the baseline: `true` when one arrived,
-    /// `false` on shutdown or after 30 seconds without one.
-    pub async fn watch(
-        mut self,
-        user_id: &UserId,
-        device_id: &DeviceId,
-        profile_updates: bool,
-        profile_after_sn: Option<Seqnum>,
-    ) -> AppResult<bool> {
-        if profile_change_is_ready(profile_updates, profile_after_sn, self.baseline.profile_sn) {
+    ensure_listener_started();
+    let mut wakeup_rx = subscribe_wakeup();
+    // Same-process count changes (push actions evaluated after publication)
+    // advance only the notification cursor, which no NOTIFY trigger watches.
+    let mut local_rx = crate::data::sync_watch::subscribe();
+    let deadline = tokio::time::Instant::now() + DEFAULT_MAX_WATCH_DURATION;
+    let mut woken_by_notify = false;
+    let mut spurious_cooldown: Option<Duration> = None;
+
+    loop {
+        if crate::SHUTDOWN.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        // Mark the current wakeup generation as seen BEFORE querying the snapshot so a
+        // NOTIFY arriving concurrently with load_watch_snapshot resolves wakeup_rx.changed()
+        // immediately instead of waiting for the fallback sleep.
+        let seen_state = *wakeup_rx.borrow_and_update();
+        local_rx.borrow_and_update();
+
+        if load_watch_snapshot(user_id, device_id, profile_updates)
+            .await?
+            .has_updates_since(baseline)
+        {
             return Ok(true);
         }
-        let baseline = &self.baseline;
-        let updates = &mut self.updates;
-        tokio::select! {
-            _ = crate::ROTATE.watch() => Ok(false),
-            result = async {
-                // The first tick rechecks writes made while the response was built.
-                // Subsequent ticks cover other processes and streams without local signals.
-                let mut fallback = tokio::time::interval(Duration::from_secs(3));
-                fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    tokio::select! {
-                        _ = updates.changed() => {},
-                        _ = fallback.tick() => {},
-                    }
-                    if load_watch_snapshot(user_id, device_id, profile_updates).await?.has_updates_since(baseline) {
-                        return Ok(true);
+
+        let mut now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(false);
+        }
+
+        if woken_by_notify {
+            woken_by_notify = false;
+            let delay = next_spurious_cooldown(spurious_cooldown);
+            spurious_cooldown = Some(delay);
+            let cooldown = delay.min(deadline - now);
+            tokio::select! {
+                _ = crate::ROTATE.watch() => return Ok(false),
+                _ = tokio::time::sleep(cooldown) => {
+                    if crate::SHUTDOWN.load(Ordering::Acquire) {
+                        return Ok(false);
                     }
                 }
-            } => result,
-            _ = tokio::time::sleep(Duration::from_secs(30)) => {
-                load_watch_snapshot(user_id, device_id, profile_updates)
-                    .await
-                    .map(|snap| snap.has_updates_since(baseline))
+            }
+            now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Ok(false);
+            }
+        }
+
+        let fallback_interval = if is_listener_healthy() {
+            HEALTHY_FALLBACK_INTERVAL
+        } else {
+            UNHEALTHY_FALLBACK_INTERVAL
+        };
+        let sleep_deadline = (now + fallback_interval).min(deadline);
+
+        loop {
+            let current_now = tokio::time::Instant::now();
+            if current_now >= sleep_deadline {
+                spurious_cooldown = None;
+                break;
+            }
+            tokio::select! {
+                _ = crate::ROTATE.watch() => return Ok(false),
+                changed = wakeup_rx.changed() => {
+                    if crate::SHUTDOWN.load(Ordering::Acquire) || changed.is_err() {
+                        return Ok(false);
+                    }
+                    let latest = *wakeup_rx.borrow_and_update();
+                    if latest.has_relevant_change(seen_state, profile_updates) {
+                        woken_by_notify = true;
+                        break;
+                    }
+                }
+                changed = local_rx.changed() => {
+                    if crate::SHUTDOWN.load(Ordering::Acquire) || changed.is_err() {
+                        return Ok(false);
+                    }
+                    local_rx.borrow_and_update();
+                    woken_by_notify = true;
+                    break;
+                }
+                _ = tokio::time::sleep_until(sleep_deadline) => {
+                    if crate::SHUTDOWN.load(Ordering::Acquire) {
+                        return Ok(false);
+                    }
+                    spurious_cooldown = None;
+                    break;
+                }
             }
         }
     }
 }
 
-/// Wait up to `duration` for any sync stream update since the watcher's
-/// baseline. Performs a final lightweight snapshot probe if `duration` expires
-/// (unless shutting down), so updates arriving in the last moment are never
-/// missed while genuinely idle timeouts skip re-running the sync pipeline.
+/// Wait up to `duration` for any sync stream update since `baseline`.
+/// Performs a final lightweight snapshot probe if `duration` expires mid-sleep
+/// (unless shutting down), so updates arriving in the last poll interval are
+/// never missed while genuinely idle timeouts skip re-running the sync pipeline.
 pub(crate) async fn wait_for_updates(
     duration: Duration,
     user_id: &UserId,
     device_id: &DeviceId,
     profile_updates: bool,
     profile_after_sn: Option<Seqnum>,
-    watcher: Watcher,
+    baseline: &WatchSnapshot,
 ) -> AppResult<bool> {
     if duration.is_zero() {
         return Ok(false);
     }
-    let baseline = watcher.baseline.clone();
     match tokio::time::timeout(
         duration,
-        watcher.watch(user_id, device_id, profile_updates, profile_after_sn),
+        watch_from_ref(
+            user_id,
+            device_id,
+            profile_updates,
+            profile_after_sn,
+            baseline,
+        ),
     )
     .await
     {
@@ -244,13 +604,19 @@ pub(crate) async fn wait_for_updates(
         Err(_) if crate::SHUTDOWN.load(std::sync::atomic::Ordering::Acquire) => Ok(false),
         Err(_) => load_watch_snapshot(user_id, device_id, profile_updates)
             .await
-            .map(|snap| snap.has_updates_since(&baseline)),
+            .map(|snap| snap.has_updates_since(baseline)),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::profile_change_is_ready;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use super::{
+        ListenerExit, SPURIOUS_WAKEUP_COOLDOWN_INITIAL, SPURIOUS_WAKEUP_COOLDOWN_MAX, WakeupScope,
+        WakeupState, drive_wakeup_stream, next_spurious_cooldown, profile_change_is_ready,
+    };
 
     #[test]
     fn profile_changes_at_or_after_the_response_token_are_already_ready() {
@@ -259,6 +625,115 @@ mod tests {
         assert!(!profile_change_is_ready(true, Some(10), 9));
         assert!(!profile_change_is_ready(false, Some(10), 11));
         assert!(!profile_change_is_ready(true, None, 11));
+    }
+
+    #[test]
+    fn spurious_cooldown_backs_off_exponentially_to_cap() {
+        let mut current = None;
+        let expected = [
+            SPURIOUS_WAKEUP_COOLDOWN_INITIAL,
+            Duration::from_millis(400),
+            Duration::from_millis(800),
+            Duration::from_millis(1600),
+            SPURIOUS_WAKEUP_COOLDOWN_MAX,
+            SPURIOUS_WAKEUP_COOLDOWN_MAX,
+        ];
+        for want in expected {
+            let next = next_spurious_cooldown(current);
+            assert_eq!(next, want);
+            current = Some(next);
+        }
+    }
+
+    #[test]
+    fn profile_only_wakeup_is_ignored_when_profiles_not_watched() {
+        let base = WakeupState {
+            general: 3,
+            profile: 7,
+        };
+        let profile_only = WakeupState {
+            general: 3,
+            profile: 8,
+        };
+        let general = WakeupState {
+            general: 4,
+            profile: 7,
+        };
+        assert!(!profile_only.has_relevant_change(base, false));
+        assert!(profile_only.has_relevant_change(base, true));
+        assert!(general.has_relevant_change(base, false));
+        assert!(general.has_relevant_change(base, true));
+    }
+
+    #[tokio::test]
+    async fn wakeup_stream_coalesces_burst_and_merges_scopes() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Result<&'static str, &str>>();
+        let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
+        let wakeups = Arc::new(Mutex::new(Vec::new()));
+        let wakeups_for_task = Arc::clone(&wakeups);
+
+        let handle = tokio::spawn(async move {
+            drive_wakeup_stream(
+                stream,
+                Duration::from_millis(40),
+                |payload| WakeupScope::from_payload(payload),
+                move |scope| {
+                    wakeups_for_task.lock().unwrap().push(scope);
+                },
+            )
+            .await
+        });
+
+        // Burst of profile-only notifications coalesces into one ProfileOnly wakeup.
+        for _ in 0..10 {
+            tx.send(Ok("user_profile_changes")).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert_eq!(*wakeups.lock().unwrap(), vec![WakeupScope::ProfileOnly]);
+
+        // Mixed burst upgrades ProfileOnly to General within the same window.
+        tx.send(Ok("user_profile_changes")).unwrap();
+        tx.send(Ok("room_typings")).unwrap();
+        tx.send(Ok("event_points")).unwrap();
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert_eq!(
+            *wakeups.lock().unwrap(),
+            vec![WakeupScope::ProfileOnly, WakeupScope::General]
+        );
+
+        // Closing the stream while idle exits cleanly for reconnect without extra wakeup.
+        drop(tx);
+        assert_eq!(handle.await.unwrap(), ListenerExit::Reconnect);
+        assert_eq!(wakeups.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn wakeup_stream_flushes_pending_notification_on_disconnect() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Result<&'static str, &str>>();
+        let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
+        let wakeups = Arc::new(Mutex::new(Vec::new()));
+        let wakeups_for_task = Arc::clone(&wakeups);
+
+        let handle = tokio::spawn(async move {
+            drive_wakeup_stream(
+                stream,
+                Duration::from_secs(5),
+                |payload| WakeupScope::from_payload(payload),
+                move |scope| {
+                    wakeups_for_task.lock().unwrap().push(scope);
+                },
+            )
+            .await
+        });
+
+        tx.send(Ok("event_points")).unwrap();
+        drop(tx);
+        assert_eq!(handle.await.unwrap(), ListenerExit::Reconnect);
+        assert_eq!(
+            *wakeups.lock().unwrap(),
+            vec![WakeupScope::General],
+            "pending coalesced notification must flush before reconnect"
+        );
     }
 }
 
@@ -272,7 +747,7 @@ mod database_tests {
         crate::test_database::init();
         let user: OwnedUserId = "@watch_notify:example.org".try_into().unwrap();
         let device: &DeviceId = "NOTIFY".into();
-        let watcher = Watcher::new(&user, device, false).await.unwrap();
+        let baseline = load_watch_snapshot(&user, device, false).await.unwrap();
         // Model a key committed after the first response was built but before watch().
         crate::data::user::device::add_to_device_event(
             &user,
@@ -286,17 +761,17 @@ mod database_tests {
         assert!(
             tokio::time::timeout(
                 Duration::from_secs(1),
-                watcher.watch(&user, device, false, None),
+                watch_from(&user, device, false, None, baseline),
             )
             .await
             .unwrap()
             .unwrap()
         );
 
-        let watcher = Watcher::new(&user, device, false).await.unwrap();
-        let waiting = watcher.watch(&user, device, false, None);
+        let baseline = load_watch_snapshot(&user, device, false).await.unwrap();
+        let waiting = watch_from(&user, device, false, None, baseline);
         tokio::pin!(waiting);
-        // Let the immediate fallback tick finish; the next tick is three seconds away.
+        // Let the first snapshot check finish; the fallback poll is seconds away.
         assert!(
             tokio::time::timeout(Duration::from_millis(100), &mut waiting)
                 .await
@@ -342,8 +817,8 @@ mod database_tests {
         diesel::sql_query("INSERT INTO room_users (event_id,event_sn,room_id,user_id,user_server_id,sender_id,membership,created_at) VALUES ('$watch-typing-member',1,'!watch_typing:example.org','@watch_typing:example.org','example.org','@watch_typing:example.org','join',0)")
             .execute(&mut crate::data::db()).await.unwrap();
         for typing in [true, false] {
-            let watcher = Watcher::new(&user, device, false).await.unwrap();
-            let waiting = watcher.watch(&user, device, false, None);
+            let baseline = load_watch_snapshot(&user, device, false).await.unwrap();
+            let waiting = watch_from(&user, device, false, None, baseline);
             tokio::pin!(waiting);
             assert!(
                 tokio::time::timeout(Duration::from_millis(100), &mut waiting)
@@ -815,25 +1290,18 @@ mod shutdown_and_index_review_tests {
             seeded_sync["device_unused_fallback_key_types"],
             json!(["signed_curve25519"])
         );
-        let key_since = seeded_sync["next_batch"].as_str().unwrap().to_owned();
+        let mut key_since = seeded_sync["next_batch"].as_str().unwrap().to_owned();
 
-        let service_claim = Service::new(crate::routing::root());
-        let claim_during_poll = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            // Claim both the OTK and then the fallback key while alice's long-poll is sleeping.
-            for _ in 0..2 {
-                authed_json(
-                    TestClient::post("http://localhost/_matrix/client/v3/keys/claim")
-                        .add_header("Authorization", "Bearer bob", true)
-                        .json(&json!({
-                            "one_time_keys": { "@alice:pr4.example": { "D": "signed_curve25519" } }
-                        })),
-                    &service_claim,
-                )
-                .await;
-            }
-            // Also trigger a peer device key update for @bob:pr4.example.
-            authed_json(
+        // Each mutation can wake sync independently. A response to the first
+        // claim need not include the later fallback claim or peer upload.
+        for step in 0..3 {
+            let update = if step < 2 {
+                TestClient::post("http://localhost/_matrix/client/v3/keys/claim")
+                    .add_header("Authorization", "Bearer bob", true)
+                    .json(&json!({
+                        "one_time_keys": { "@alice:pr4.example": { "D": "signed_curve25519" } }
+                    }))
+            } else {
                 TestClient::post("http://localhost/_matrix/client/v3/keys/upload")
                     .add_header("Authorization", "Bearer bob", true)
                     .json(&json!({
@@ -844,53 +1312,47 @@ mod shutdown_and_index_review_tests {
                             "keys": {},
                             "signatures": {}
                         }
-                    })),
-                &service_claim,
-            )
-            .await;
-        });
-        // The fork's watcher wakes the long poll on the first local write (patch
-        // sync-wakeups), so the claims and the key upload can arrive over
-        // consecutive responses. Follow the stream until bob's writes are done:
-        // OTK and fallback counts are state (the latest response counts), device
-        // list changes accumulate.
-        let mut since = key_since.clone();
-        let mut changed_users = Vec::new();
-        let mut refreshed_sync = json!(null);
-        for _ in 0..20 {
-            let finished = claim_during_poll.is_finished();
-            refreshed_sync = authed_json(
+                    }))
+            };
+            let service_update = Service::new(crate::routing::root());
+            let update_during_poll = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                authed_json(update, &service_update).await;
+            });
+            let refreshed_sync = authed_json(
                 TestClient::get("http://localhost/_matrix/client/v3/sync")
-                    .query("since", &since)
-                    .query("timeout", "150")
+                    .query("since", &key_since)
+                    .query("timeout", "5000")
                     .add_header("Authorization", "Bearer alice", true),
                 &service,
             )
             .await;
-            if let Some(changed) = refreshed_sync["device_lists"]["changed"].as_array() {
-                changed_users.extend(changed.iter().cloned());
+            update_during_poll.await.unwrap();
+            assert!(
+                refreshed_sync["device_one_time_keys_count"]
+                    .as_object()
+                    .is_none_or(|m| m.is_empty()),
+                "claimed OTK during long-poll must refresh sync response: {refreshed_sync}"
+            );
+            assert_eq!(
+                refreshed_sync["device_unused_fallback_key_types"],
+                if step == 0 {
+                    json!(["signed_curve25519"])
+                } else {
+                    json!([])
+                },
+                "fallback usage must match the completed claim: {refreshed_sync}"
+            );
+            if step == 2 {
+                assert!(
+                    refreshed_sync["device_lists"]["changed"]
+                        .as_array()
+                        .is_some_and(|arr| arr.iter().any(|u| u == "@bob:pr4.example")),
+                    "peer device key change during long-poll must refresh sync response: {refreshed_sync}"
+                );
             }
-            since = refreshed_sync["next_batch"].as_str().unwrap().to_owned();
-            if finished {
-                break;
-            }
+            key_since = refreshed_sync["next_batch"].as_str().unwrap().to_owned();
         }
-        claim_during_poll.await.unwrap();
-        assert!(
-            refreshed_sync["device_one_time_keys_count"]
-                .as_object()
-                .is_none_or(|m| m.is_empty()),
-            "claimed OTK during long-poll must refresh sync response: {refreshed_sync}"
-        );
-        assert_eq!(
-            refreshed_sync["device_unused_fallback_key_types"],
-            json!([]),
-            "claimed fallback key during long-poll must refresh sync response: {refreshed_sync}"
-        );
-        assert!(
-            changed_users.iter().any(|u| u == "@bob:pr4.example"),
-            "peer device key change during long-poll must refresh sync response: {changed_users:?}"
-        );
 
         // 4c. Verify events arriving in a world-readable peeked room (where alice is NOT a
         //     member) during an idle long-poll refresh sync and deliver `rooms.peek`.
@@ -919,7 +1381,7 @@ mod shutdown_and_index_review_tests {
             .unwrap();
         let peek_baseline_sync = authed_json(
             TestClient::get("http://localhost/_matrix/client/v3/sync")
-                .query("since", refreshed_sync["next_batch"].as_str().unwrap())
+                .query("since", &key_since)
                 .add_header("Authorization", "Bearer alice", true),
             &service,
         )
@@ -1063,3 +1525,6 @@ mod shutdown_and_index_review_tests {
             .unwrap();
     }
 }
+
+#[cfg(test)]
+mod listen_notify_review_tests;

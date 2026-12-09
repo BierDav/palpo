@@ -42,7 +42,7 @@ jobs:
       - name: Publication ref guard regressions
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/scripts -p 'test_check_publish_ref.py'
       - name: Typos check with custom config file
-        uses: crate-ci/typos@v1.52.2
+        uses: crate-ci/typos@v1.53.0
 
   deny:
     name: Cargo deny
@@ -221,6 +221,7 @@ jobs:
             delayed_event::deactivation_tests::scheduling_races_deactivation
             delayed_event::deactivation_tests::interrupted_dispatch_preserves_delivery
             routing::client::oidc::tests::review_security_receipts_sessions_and_oidc_bindings
+            routing::client::session::auth_ratelimit_security_review_tests::review_rate_limiter_token_hashing_argon2_uiaa_and_delegated_sso
             routing::federation::user::review_tests::review_federation_keys_reject_relay_spoofing_and_client_panics
             sync_v3::resource_review_tests::review_live_promotion_and_purge_share_fence_and_atomic_tips
             sync_v3::resource_review_tests::review_filtered_room_skips_payloads_and_keeps_independent_membership
@@ -233,6 +234,7 @@ jobs:
             concurrency_review_tests::review_receipt_latest_projection_retains_log_and_threads
             watcher::review_tests::review_watch_receipts_presence_and_pre_response_baseline
             watcher::shutdown_and_index_review_tests::review_sync_timeout_rotate_sn_indexes_and_incremental_state_diff
+            watcher::listen_notify_review_tests::review_listen_notify_wakeup_state_batching_and_sharded_caches
             routing::admin::contract_tests::review_admin_operations_report_committed_results_and_failures
             sync_v3::to_device_batch_tests::to_device_batches_retry_and_ack_without_skipping_backlog
             routing::client::room::state::state_snapshot_tests::review_state_gets_share_departure_snapshot_and_rejoin_boundary
@@ -244,6 +246,7 @@ jobs:
             server_key::notary_tests::review_notary_routes_verify_attestations_and_separate_request_from_event_keys
             server_key::history_capacity_tests::review_verified_history_capacity_and_snapshot_restore
             sending::tests::federation_send_with_one_permit_makes_progress_and_returns_permits
+            routing::client::key::key_upload_review_tests::review_key_upload_ownership_sig_hygiene_and_backup_version_atomicity
             user::pusher::tests::review_rejected_gateway_keys_only_remove_matching_pusher
             sending::delivery_tests::http_push_retries_failed_gateway_without_acknowledging_queue
             sending::guard::tests::review_sender_survives_ack_failure_and_recovers_startup_failure
@@ -251,6 +254,7 @@ jobs:
             user::key::publication_tests::review_key_change_publication_fence_survives_commit_rollback_and_cancellation
             sending::guard::readiness_tests::review_readiness_http_tracks_pool_and_sender_recovery_without_breaking_liveness
             routing::client::key::key_changes_tests::review_keys_changes_tracks_shared_encrypted_membership_windows
+            sending::guard::lease_backoff_review_tests::review_active_active_destination_leases_and_monotonic_backoff
             user::device_lists::batch_tests::review_device_lists_batch_rooms_and_pin_changed_and_left
             directory::tests::review_public_rooms_filters_networks_and_bidirectional_pages
             room::timeline::batch_tests::review_timeline_batch_preserves_events_and_bounds_storage_queries
@@ -260,9 +264,13 @@ jobs:
             sending::guard::selection_tests::rejected_pdu_survives_its_batch_without_blocking_new_traffic
             sending::guard::selection_tests::review_outbound_scheduler_is_fair_under_slow_claim_and_ack
             sending::guard::selection_tests::review_outbound_scheduler_preserves_wakeup_during_empty_probe
+            routing::client::account::account_deactivate_review_tests::review_deactivate_erase_knocks_and_space_hierarchy_pagination
+            routing::client::account::account_deactivate_review_tests::review_erase_recovery_registers_before_early_room_failure
             observability::tests::review_outbound_diagnostics_tracks_queue_pool_failures_and_restored_rows
             observability::tests::review_outbound_process_restart_preserves_requests_and_reports_recovery
+            supervisor::multi_instance_ops_review_tests::review_multi_instance_keypair_coherent_caches_supervision_and_ops_security
             routing::capability_contract_tests::review_threepid_capabilities_and_rejections_match_routes
+            routing::client::oidc::security_review_tests::review_oidc_jwks_nonce_ssrf_and_github_verified_email
             routing::capability_contract_tests::review_thirdparty_queries_track_live_appservice_disable
             routing::thirdparty_peer_tests::review_thirdparty_queries_isolate_failed_peers_and_preserve_instances
             sync_v3::protocol_contract_tests::review_protocol_openid_full_state_filters_and_leave_retry
@@ -272,14 +280,18 @@ jobs:
             routing::client::profile_query::tests::review_batch_profiles_known_local_data_and_validation
             routing::client::profile_query::tests::review_batch_profiles_disabled
             routing::client::profile_query::tests::review_batch_profiles_rate_limit
+            routing::client::media::media_rate_streaming_review_tests::review_get_rate_limits_ipv6_streaming_media_and_preview_single_fetch
             routing::client::room::receipt::review_tests::review_receipts_preserve_notifications_scopes_and_authorization
             routing::client::room::event::redaction_review_tests::review_redactions_enforce_permissions_room_bounds_v11_and_threads
             routing::federation::event::review_tests::review_missing_events_deduplicates_dag_and_honors_depth
+            sync_v5::multi_instance_fence_review_tests::review_multi_instance_sync_v5_fences_room_locks_and_dag_bounds
             room::push_action::tests::review_push_actions_are_atomic_idempotent_and_receipt_serialized
+            room::push_action::review_tests::review_push_batch_redaction_retention_relations_and_visibility
             sending::push_authorization_tests::http_push_authorization_tracks_membership_and_current_invitation
             routing::client::oidc::redirect_tests::http_oidc_redirect_requires_trusted_client
             routing::client::media::thumbnail_response_tests::http_remote_thumbnail_strips_untrusted_response_headers
             sync_v5::resource_review_tests::review_sync_http_bounds_and_required_state_batch_delivery
+            sync_v5::cache_coalesce_review_tests::review_policy_unlock_device_list_frame_cache_and_sync_v5_single_save
             sync_v5::resource_review_tests::review_sync_orphans_expire_without_persisted_rows_and_cache_is_bounded
             sync_v5::resource_review_tests::review_required_state_cas_rebases_and_failed_writes_do_not_ack_delivery
             sync_v5::resource_review_tests::review_old_required_state_response_cannot_settle_new_configuration
@@ -287,6 +299,8 @@ jobs:
             routing::admin::user_admin::list_tests::review_admin_list_deactivation_contract_and_clamped_pagination
             user::profile::tests::review_profile_writes_propagate_across_routes_and_retry_partial_rooms
             sync_v5::typing_batch_review_tests::review_sliding_typing_batches_queries_without_read_deletes
+            routing::client::protocol_gaps_review_tests::review_appservice_alias_search_visibility_key_cache_and_notifications
+            routing::client::route_rate_remote_media_review_tests::review_unmounted_route_rate_limits_and_remote_media_guards
           )
           # The shared PostgreSQL batch selects this substring, including in
           # module names. Global-owning cases must never enter that process.

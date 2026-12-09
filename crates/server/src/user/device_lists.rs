@@ -86,6 +86,18 @@ static FRAME_CACHE: LazyLock<Mutex<FrameCache>> = LazyLock::new(|| {
     })
 });
 
+#[cfg(test)]
+pub(crate) fn clear_frame_cache_for_tests() {
+    let mut cache = FRAME_CACHE.lock().unwrap();
+    cache.frames.clear();
+    cache.members = 0;
+}
+
+#[cfg(test)]
+pub(crate) fn cached_frame_count_for_tests() -> usize {
+    FRAME_CACHE.lock().unwrap().frames.len()
+}
+
 /// The newest publication frame of one candidate room before each endpoint.
 struct RoomFrames {
     room_id: OwnedRoomId,
