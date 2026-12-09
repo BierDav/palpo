@@ -200,6 +200,10 @@ jobs:
           # Configuration and pools are process-global. Give each exact case
           # its own process and empty database in both supported feature modes.
           cases=(
+            routing::client::user::room_preferences_tests::http_room_tags_use_standard_routes_bodies_and_sync_echoes
+            routing::client::user::room_preferences_tests::http_reading_old_events_clears_counts_without_new_timeline_events
+            sync_v3::invite_join_tests::http_classic_invite_join_at_returned_timeline_boundary
+            sync_v3::invite_join_tests::http_sliding_invite_join_and_required_state_without_timeline
             sync_v3::resource_review_tests::review_sync_batches_frames_and_skips_empty_event_sections
             media::preview::delegation::tests::review_appservice_previews_opt_in_policy_and_failures
             media::preview::delegation::tests::review_appservice_previews_disabled_uses_local_cache
@@ -224,6 +228,8 @@ jobs:
             sync_v3::resource_review_tests::review_sync_notification_queries_follow_emitted_fields
             sync_v3::resource_review_tests::review_filtered_sync_skips_inert_rooms_without_losing_sticky_or_read_updates
             sync_v3::activity_review_tests::review_incremental_sync_skips_quiet_rooms_and_delivers_independent_updates
+            sync_v3::thread_notification_tests::review_thread_notification_filter_skips_unchanged_rooms_and_delivers_thread_counts
+            sync_v3::thread_notification_tests::review_lateral_frame_capture_matches_distinct_on_publication_frames
             concurrency_review_tests::review_purge_preserves_tips_and_resumes_committed_batches
             concurrency_review_tests::review_receipt_latest_projection_retains_log_and_threads
             watcher::review_tests::review_watch_receipts_presence_and_pre_response_baseline
@@ -249,6 +255,7 @@ jobs:
             sending::guard::readiness_tests::review_readiness_http_tracks_pool_and_sender_recovery_without_breaking_liveness
             routing::client::key::key_changes_tests::review_keys_changes_tracks_shared_encrypted_membership_windows
             sending::guard::lease_backoff_review_tests::review_active_active_destination_leases_and_monotonic_backoff
+            user::device_lists::batch_tests::review_device_lists_batch_rooms_and_pin_changed_and_left
             directory::tests::review_public_rooms_filters_networks_and_bidirectional_pages
             room::timeline::batch_tests::review_timeline_batch_preserves_events_and_bounds_storage_queries
             directory::batch_tests::review_public_directory_batching_preserves_pages_and_measures_queries

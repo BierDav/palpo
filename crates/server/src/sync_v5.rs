@@ -114,17 +114,34 @@ async fn sort_rooms_by_activity(rooms: &mut [&RoomId]) -> AppResult<()> {
         return Ok(());
     }
 
+    #[derive(diesel::QueryableByName)]
+    struct RoomActivity {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        room_id: String,
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        event_sn: Seqnum,
+    }
+
     let room_strs: Vec<&str> = rooms.iter().map(|r| r.as_str()).collect();
+    // An idle poll also checks room order. Use the (room_id, event_sn) index to
+    // read one event position per room instead of scanning the room's history.
+    let results = diesel::sql_query(
+        "SELECT candidate.room_id, last_event.event_sn
+         FROM unnest($1::text[]) AS candidate(room_id)
+         CROSS JOIN LATERAL (
+             SELECT event_sn FROM event_points
+             WHERE room_id = candidate.room_id
+             ORDER BY event_sn DESC LIMIT 1
+         ) AS last_event",
+    )
+    .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(room_strs)
+    .load::<RoomActivity>(&mut crate::data::db())
+    .await?;
 
-    let results: Vec<(String, i64)> = event_points::table
-        .filter(event_points::room_id.eq_any(&room_strs))
-        .distinct_on(event_points::room_id)
-        .order_by((event_points::room_id.asc(), event_points::event_sn.desc()))
-        .select((event_points::room_id, event_points::event_sn))
-        .load(&mut crate::data::db())
-        .await?;
-
-    let last_sn: BTreeMap<&str, i64> = results.iter().map(|(r, sn)| (r.as_str(), *sn)).collect();
+    let last_sn: BTreeMap<_, _> = results
+        .iter()
+        .map(|r| (r.room_id.as_str(), r.event_sn))
+        .collect();
 
     rooms.sort_by(|a, b| {
         let sn_a = last_sn.get(a.as_str()).copied().unwrap_or(0);
@@ -224,7 +241,6 @@ struct PendingPresenceUsers {
     removed: BTreeSet<OwnedUserId>,
 }
 
-#[cfg(feature = "unstable-msc4494")]
 fn require_list_window_acknowledgements(cached: &mut SlidingSyncCache) {
     if !cached.list_window_acknowledgements {
         cached.list_windows.clear();
@@ -1015,15 +1031,12 @@ fn apply_acknowledgements(cached: &mut SlidingSyncCache, since: &crate::event::S
         // been prepared concurrently or lost in transit; replay is safe.
         cached.pending_required_state.clear();
     }
-    #[cfg(feature = "unstable-msc4494")]
+    require_list_window_acknowledgements(cached);
+    if let Some(token) = since.original.as_deref()
+        && let Some(windows) = cached.pending_list_windows.remove(token)
     {
-        require_list_window_acknowledgements(cached);
-        if let Some(token) = since.original.as_deref()
-            && let Some(windows) = cached.pending_list_windows.remove(token)
-        {
-            cached.list_windows.extend(windows);
-            cached.pending_list_windows.clear();
-        }
+        cached.list_windows.extend(windows);
+        cached.pending_list_windows.clear();
     }
     #[cfg(feature = "unstable-msc4262")]
     acknowledge_profile_updates(cached, since.event_sn);
@@ -1047,14 +1060,11 @@ async fn acknowledge_connection_deliveries(
             .original
             .as_deref()
             .is_some_and(|token| cached.pending_required_state.contains_key(token));
-        #[cfg(feature = "unstable-msc4494")]
         let needs_list_windows = !cached.list_window_acknowledgements
             || since
                 .original
                 .as_deref()
                 .is_some_and(|token| cached.pending_list_windows.contains_key(token));
-        #[cfg(not(feature = "unstable-msc4494"))]
-        let needs_list_windows = false;
         #[cfg(feature = "unstable-msc4262")]
         let needs_profiles = profile_acknowledgement_due(&cached, since.event_sn);
         #[cfg(not(feature = "unstable-msc4262"))]
@@ -1232,6 +1242,16 @@ async fn sync_events_at_position(
     let invite_snapshot =
         crate::membership::invited_rooms_for_sync(sender_id, 0, device_id, curr_sn).await?;
     let next_batch = curr_sn + 1;
+    let to_device = collect_to_device(
+        SyncInfo {
+            sender_id,
+            device_id,
+            since_sn,
+            req_body,
+        },
+        next_batch,
+    )
+    .await?;
 
     let all_joined_rooms = data::user::joined_rooms(sender_id).await?;
     let ignored_users = crate::user::ignored_users(sender_id).await;
@@ -1267,8 +1287,8 @@ async fn sync_events_at_position(
 
     // Fast path: client's pos is ahead of curr_sn (the typical idle case where
     // a client immediately re-polls with the pos we just handed it). There are
-    // no new events to deliver, but selected invitations or profiles may still
-    // need their first delivery. Otherwise emit each requested list's count
+    // no new events to deliver, but new list positions or selected room data
+    // may still need delivery. Otherwise emit each requested list's count
     // so sliding-sync clients (matrix-rust-sdk in particular) can compute
     // `fully_loaded` and stop tight-polling. Omitting `count` here makes the
     // SDK skip `update_request_generator_state`, which keeps `fully_loaded`
@@ -1276,25 +1296,16 @@ async fn sync_events_at_position(
     // request flood.
     if since_sn > curr_sn {
         let mut res = SyncEventsResBody::new(next_batch.to_string());
-        #[cfg(feature = "unstable-msc4494")]
-        let previous_list_windows = load_or_create_connection(
+        let entry = load_or_create_connection(
             &sender_id.to_owned(),
             &device_id.to_owned(),
             &req_body.conn_id,
         )
-        .await
-        .lock()
-        .unwrap()
-        .list_windows
-        .clone();
-        #[cfg(feature = "unstable-msc4494")]
+        .await;
+        let previous_list_windows = entry.lock().unwrap().list_windows.clone();
         let mut lists_owe_update = false;
-        #[cfg(not(feature = "unstable-msc4494"))]
-        let lists_owe_update = false;
         #[cfg(feature = "unstable-msc4262")]
         let profiles_enabled = req_body.extensions.profiles.enabled.unwrap_or(false);
-        #[cfg(not(feature = "unstable-msc4262"))]
-        let profiles_enabled = false;
         #[cfg(feature = "unstable-msc4559")]
         let presence_enabled = req_body.extensions.presence.enabled.unwrap_or(false);
         #[cfg(not(feature = "unstable-msc4559"))]
@@ -1316,59 +1327,37 @@ async fn sync_events_at_position(
                 &dm_rooms,
             )
             .await;
-            if cfg!(feature = "unstable-msc4494")
-                || profiles_enabled
-                || presence_enabled
-                || active_rooms
-                    .iter()
-                    .any(|room_id| invite_snapshot.has_pending_delivery(room_id))
-            {
-                let mut sorted_rooms = active_rooms.clone();
-                sort_rooms_by_activity(&mut sorted_rooms).await?;
-                let mut selected = BTreeSet::new();
-                #[cfg(feature = "unstable-msc4494")]
-                let mut window = ListWindow::new();
-                let ranges = if list.ranges.is_empty() {
-                    vec![(0, 50)]
-                } else {
-                    list.ranges.clone()
-                };
-                for (start, inclusive_end) in ranges {
-                    let start = start.min(sorted_rooms.len());
-                    let end = inclusive_end.saturating_add(1).min(sorted_rooms.len());
-                    if start < end {
-                        #[cfg(feature = "unstable-msc4494")]
-                        window.extend(
-                            (start..end).zip(
-                                sorted_rooms[start..end]
-                                    .iter()
-                                    .map(|room_id| (*room_id).to_owned()),
-                            ),
-                        );
-                        selected.extend(
-                            sorted_rooms[start..end]
-                                .iter()
-                                .map(|room_id| (*room_id).to_owned()),
-                        );
-                    }
+            let count = active_rooms.len();
+            let mut sorted_rooms = active_rooms;
+            sort_rooms_by_activity(&mut sorted_rooms).await?;
+            let mut window = ListWindow::new();
+            for range in list_ranges(list) {
+                let start = range.0.min(count);
+                let end = range.1.saturating_add(1).min(count);
+                if start >= end {
+                    continue;
                 }
-                #[cfg(feature = "unstable-msc4494")]
-                {
-                    lists_owe_update |= previous_list_windows.get(list_id) != Some(&window);
-                }
-                invites_owe_delivery |= selected
-                    .iter()
-                    .any(|room_id| invite_snapshot.has_pending_delivery(room_id));
-                #[cfg(feature = "unstable-msc4262")]
-                if profiles_enabled {
-                    room_subset.extend(selected.iter().cloned());
-                    listed_rooms.insert(list_id.clone(), selected);
-                }
+                window.extend(
+                    (start..end).zip(
+                        sorted_rooms[start..end]
+                            .iter()
+                            .map(|room_id| (*room_id).to_owned()),
+                    ),
+                );
+            }
+            lists_owe_update |= previous_list_windows.get(list_id) != Some(&window);
+            invites_owe_delivery |= window
+                .values()
+                .any(|room_id| invite_snapshot.has_pending_delivery(room_id));
+            #[cfg(feature = "unstable-msc4262")]
+            if profiles_enabled {
+                room_subset.extend(window.values().cloned());
+                listed_rooms.insert(list_id.clone(), window.into_values().collect());
             }
             res.lists.insert(
                 list_id.clone(),
                 sync_events::v5::SyncList {
-                    count: active_rooms.len(),
+                    count,
                     ops: Vec::new(),
                 },
             );
@@ -1398,12 +1387,6 @@ async fn sync_events_at_position(
         #[cfg(not(feature = "unstable-msc4262"))]
         let profiles_owe_snapshot = false;
 
-        let entry = load_or_create_connection(
-            &sender_id.to_owned(),
-            &device_id.to_owned(),
-            &req_body.conn_id,
-        )
-        .await;
         let required_state_owed = {
             let cached = entry.lock().unwrap();
             cached.required_state_refresh || !cached.pending_required_state.is_empty()
@@ -1415,6 +1398,7 @@ async fn sync_events_at_position(
             && !required_state_owed
             && !sticky_enabled
         {
+            res.extensions.to_device = to_device;
             return Ok(res);
         }
     }
@@ -1439,7 +1423,7 @@ async fn sync_events_at_position(
             sticky_events: Default::default(),
             account_data: collect_account_data(sync_info, curr_sn).await?,
             e2ee: collect_e2ee(sync_info, &all_joined_rooms, curr_sn).await?,
-            to_device: collect_to_device(sync_info, next_batch).await,
+            to_device,
             receipts: collect_receipts(sync_info),
             // Who is typing is for the members of a room, not for a user it has not let in.
             typing: collect_typing(sync_info, next_batch, all_joined_rooms.iter().cloned()).await?,
@@ -1703,7 +1687,6 @@ fn window_from_sync_ops(ops: &[SyncListOp]) -> ListWindow {
 
 /// Static SYNC operations are not updates; changed positions must reach the client
 /// even if there are no new room events and the list count has not changed.
-#[cfg(feature = "unstable-msc4494")]
 pub(crate) fn has_list_window_updates(
     response: &SyncEventsResBody,
     previous: &ListWindows,
@@ -1724,47 +1707,36 @@ fn apply_list_windows_sent(
     base: &str,
     fresh_suffix: &str,
 ) -> String {
-    #[cfg(feature = "unstable-msc4494")]
+    if windows
+        .iter()
+        .all(|(id, window)| cached.list_windows.get(id) == Some(window))
     {
-        if windows
-            .iter()
-            .all(|(id, window)| cached.list_windows.get(id) == Some(window))
-        {
-            return base.to_owned();
-        }
-        let fresh = format!("{base}_w{fresh_suffix}");
-        let token = cached
-            .pending_list_windows
-            .iter()
-            .find(|(token, offered)| {
-                // State delivery certifies this exact response payload.
-                // Another response with the same list window must not
-                // borrow its token and acknowledge state it never sent.
-                !cached.pending_required_state.contains_key(*token)
-                    && token
-                        .strip_prefix(base)
-                        .is_some_and(|suffix| suffix.starts_with("_w"))
-                    && **offered == *windows
-            })
-            .map(|(token, _)| token.clone())
-            .unwrap_or(fresh);
-        // Eviction only causes a safe refresh, never an acknowledgement.
-        if cached.pending_list_windows.len() >= 16 {
-            cached.pending_list_windows.clear();
-        }
-        cached
-            .pending_list_windows
-            .insert(token.clone(), windows.clone());
-        token
+        return base.to_owned();
     }
-    #[cfg(not(feature = "unstable-msc4494"))]
-    {
-        let _ = fresh_suffix;
-        cached.list_window_acknowledgements = false;
+    let fresh = format!("{base}_w{fresh_suffix}");
+    let token = cached
+        .pending_list_windows
+        .iter()
+        .find(|(token, offered)| {
+            // State delivery certifies this exact response payload.
+            // Another response with the same list window must not
+            // borrow its token and acknowledge state it never sent.
+            !cached.pending_required_state.contains_key(*token)
+                && token
+                    .strip_prefix(base)
+                    .is_some_and(|suffix| suffix.starts_with("_w"))
+                && **offered == *windows
+        })
+        .map(|(token, _)| token.clone())
+        .unwrap_or(fresh);
+    // Eviction only causes a safe refresh, never an acknowledgement.
+    if cached.pending_list_windows.len() >= 16 {
         cached.pending_list_windows.clear();
-        cached.list_windows.extend(windows.clone());
-        base.to_owned()
     }
+    cached
+        .pending_list_windows
+        .insert(token.clone(), windows.clone());
+    token
 }
 
 async fn record_list_windows_sent(
@@ -1802,6 +1774,14 @@ async fn record_returned_invites(
     snapshot.record_returned(&returned).await
 }
 
+fn list_ranges(list: &ReqList) -> &[(usize, usize)] {
+    if list.ranges.is_empty() {
+        &[(0, 50)]
+    } else {
+        &list.ranges
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process_lists(
     SyncInfo {
@@ -1836,12 +1816,7 @@ async fn process_lists(
 
         let mut new_known_rooms: BTreeSet<OwnedRoomId> = BTreeSet::new();
         let mut ops = Vec::new();
-        let mut ranges = list.ranges.clone();
-        if ranges.is_empty() {
-            ranges.push((0, 50));
-        }
-
-        for range in &ranges {
+        for range in list_ranges(list) {
             // Ranges are inclusive [start, end] per MSC4186
             let start = range.0.min(count);
             let end = range.1.saturating_add(1).min(count); // convert to exclusive
@@ -2314,11 +2289,18 @@ async fn process_rooms(
                 .insert(key, pdu.event_sn);
             required_state.push(pdu.to_sync_state_event_for(sender_id, Some(device_id)));
         }
+        // Required state can change without a returned timeline event (notably
+        // invite -> join with timeline_limit=0). Collect/deduplicate it before
+        // suppressing idle rooms. Roomless encryption connections still never
+        // enter this loop or expand any room state.
+        let read_counts_changed = !is_initial
+            && room::user::last_read_notification(sender_id, room_id).await? >= *room_since_sn;
         if !is_initial
             && timeline.events.is_empty()
+            && required_state.is_empty()
             && invite_state.is_none()
             && receipt_size == 0
-            && required_state.is_empty()
+            && !read_counts_changed
         {
             continue;
         }
@@ -2560,28 +2542,35 @@ async fn collect_to_device(
     SyncInfo {
         sender_id,
         device_id,
-        since_sn,
         req_body,
+        ..
     }: SyncInfo<'_>,
     next_batch: Seqnum,
-) -> Option<sync_events::v5::ToDevice> {
+) -> AppResult<Option<sync_events::v5::ToDevice>> {
     if !req_body.extensions.to_device.enabled.unwrap_or(false) {
-        return None;
+        return Ok(None);
     }
 
-    data::user::device::remove_to_device_events(sender_id, device_id, since_sn - 1)
-        .await
-        .ok()?;
+    // Only the extension's token acknowledges these messages. The global pos
+    // can advance independently, including when this extension was disabled.
+    if let Some(since) = &req_body.extensions.to_device.since {
+        let since = since
+            .parse::<Seqnum>()
+            .ok()
+            .filter(|sn| *sn >= 0 && *sn <= next_batch)
+            .ok_or_else(|| crate::MatrixError::invalid_param("invalid to-device since token"))?;
+        data::user::device::remove_to_device_events(sender_id, device_id, since.saturating_sub(1))
+            .await?;
+    }
 
     let events =
         data::user::device::get_to_device_events(sender_id, device_id, None, Some(next_batch))
-            .await
-            .ok()?;
+            .await?;
 
-    Some(sync_events::v5::ToDevice {
+    Ok(Some(sync_events::v5::ToDevice {
         next_batch: next_batch.to_string(),
         events,
-    })
+    }))
 }
 
 fn collect_receipts(SyncInfo { req_body, .. }: SyncInfo<'_>) -> sync_events::v5::Receipts {
@@ -2690,7 +2679,6 @@ pub async fn update_sync_request_with_cache_and_generation(
     let original = req_body.clone();
     let (merged, known, list_counts, list_windows, generation) =
         update_connection_if_changed(&user_id, &device_id, &original.conn_id, |cached| {
-            #[cfg(feature = "unstable-msc4494")]
             require_list_window_acknowledgements(cached);
             let mut req_body = original.clone();
             let mut reset_required_state = false;
@@ -3245,6 +3233,193 @@ mod tests {
     #[cfg(any(feature = "unstable-msc4262", feature = "unstable-msc4559"))]
     use crate::core::identifiers::UserId;
     use crate::core::identifiers::{OwnedRoomId, RoomId};
+
+    #[tokio::test]
+    #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
+    async fn database_idle_sync_delivers_growing_room_list() {
+        use serde_json::json;
+
+        use super::*;
+
+        crate::test_database::init();
+        crate::config::CONFIG.get_or_init(|| {
+            serde_json::from_value(json!({
+                "server_name": "dynamic.example", "db": {"url": "unused-test-config"}
+            }))
+            .unwrap()
+        });
+        let user: OwnedUserId = "@growing_list:dynamic.example".try_into().unwrap();
+        let device: OwnedDeviceId = "GROWING_LIST".into();
+        let mut joined = HashSet::new();
+        for i in 0..3 {
+            let room = rid(&format!("!growing_{i}:dynamic.example"));
+            diesel::insert_into(rooms::table)
+                .values(data::room::NewDbRoom {
+                    id: room.clone(),
+                    version: "11".into(),
+                    is_public: false,
+                    min_depth: 0,
+                    has_auth_chain_index: false,
+                    created_at: UnixMillis::now(),
+                })
+                .execute(&mut crate::data::db())
+                .await
+                .unwrap();
+            diesel::insert_into(room_users::table)
+                .values(data::room::NewDbRoomUser {
+                    event_id: format!("$growing_{i}:dynamic.example").try_into().unwrap(),
+                    event_sn: data::next_sn().await.unwrap(),
+                    room_id: room.clone(),
+                    room_server_id: None,
+                    user_id: user.clone(),
+                    user_server_id: user.server_name().to_owned(),
+                    sender_id: user.clone(),
+                    membership: "join".into(),
+                    forgotten: false,
+                    display_name: None,
+                    avatar_url: None,
+                    state_data: None,
+                    created_at: UnixMillis::now(),
+                })
+                .execute(&mut crate::data::db())
+                .await
+                .unwrap();
+            joined.insert(room);
+        }
+
+        let sync = |end: usize, since: crate::event::SyncPosition| {
+            let (user, device) = (&user, &device);
+            async move {
+                let mut body: SyncEventsReqBody = serde_json::from_value(json!({
+                    "conn_id": "room-list",
+                    "lists": {"all_rooms": {"ranges": [[0, end]], "timeline_limit": 0}}
+                }))
+                .unwrap();
+                let (known, _, _, generation) = update_sync_request_with_cache_and_generation(
+                    user.clone(),
+                    device.clone(),
+                    &mut body,
+                )
+                .await;
+                sync_events_for_request(user, device, since, &body, &known, generation)
+                    .await
+                    .unwrap()
+            }
+        };
+        let first = sync(0, 0.into()).await;
+        let first_pos: crate::event::SyncPosition = first.pos.parse().unwrap();
+        assert_eq!(first.lists["all_rooms"].count, 3);
+        let first_window = window_from_sync_ops(&first.lists["all_rooms"].ops);
+        assert_eq!(first_window.len(), 1);
+        assert_eq!(first_pos.event_sn, data::curr_sn().await.unwrap() + 1);
+
+        // Element X grows the range at the same event position. Count alone
+        // makes the client advance without learning about the other rooms.
+        let expanded = sync(2, first_pos.clone()).await;
+        let list = &expanded.lists["all_rooms"];
+        assert_eq!(list.count, 3);
+        let window = window_from_sync_ops(&list.ops);
+        assert_eq!(window.values().cloned().collect::<HashSet<_>>(), joined);
+        for room in window.values().skip(1) {
+            assert_eq!(expanded.rooms[room].initial, Some(true));
+        }
+
+        // Drop that response and retry with the previously acknowledged token.
+        let retry = sync(2, first_pos).await;
+        assert_eq!(window_from_sync_ops(&retry.lists["all_rooms"].ops), window);
+        let pos: crate::event::SyncPosition = retry.pos.parse().unwrap();
+        assert_eq!(pos.event_sn, data::curr_sn().await.unwrap() + 1);
+
+        // Once acknowledged, the same window can go back to the idle fast path.
+        let unchanged = sync(2, pos).await;
+        assert_eq!(unchanged.lists["all_rooms"].count, 3);
+        assert!(unchanged.lists["all_rooms"].ops.is_empty());
+        assert!(unchanged.rooms.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
+    async fn database_idle_sync_delivers_and_independently_acknowledges_to_device() {
+        use serde_json::json;
+
+        use super::*;
+
+        crate::test_database::init();
+        crate::config::CONFIG.get_or_init(|| {
+            serde_json::from_value(json!({
+                "server_name": "dynamic.example", "db": {"url": "unused-test-config"}
+            }))
+            .unwrap()
+        });
+        let user: OwnedUserId = "@sas_idle:dynamic.example".try_into().unwrap();
+        let device: OwnedDeviceId = "SAS_PHONE".into();
+        let mut body: SyncEventsReqBody = serde_json::from_value(json!({
+            "extensions": {"to_device": {"enabled": true}}
+        }))
+        .unwrap();
+        data::user::device::add_to_device_event(
+            &user,
+            &user,
+            &device,
+            "m.key.verification.key",
+            json!({"key": "first"}),
+        )
+        .await
+        .unwrap();
+        let idle = data::curr_sn().await.unwrap() + 1;
+        let first = sync_events(&user, &device, idle, &body, &KnownRooms::new())
+            .await
+            .unwrap();
+        assert!(!first.is_empty_for_long_poll());
+        let first = first.extensions.to_device.unwrap();
+        assert_eq!(first.events.len(), 1);
+
+        // The old extension token removes only the first key, preserving a new one
+        // at the exclusive boundary even though the global position includes both.
+        data::user::device::add_to_device_event(
+            &user,
+            &user,
+            &device,
+            "m.key.verification.mac",
+            json!({"mac": {}}),
+        )
+        .await
+        .unwrap();
+        // Advancing the global position alone must replay both unacknowledged messages.
+        let idle = data::curr_sn().await.unwrap() + 1;
+        let retry = sync_events(&user, &device, idle, &body, &KnownRooms::new())
+            .await
+            .unwrap();
+        assert_eq!(retry.extensions.to_device.unwrap().events.len(), 2);
+        body.extensions.to_device.since = Some(first.next_batch);
+        let idle = data::curr_sn().await.unwrap() + 1;
+        let second = sync_events(&user, &device, idle, &body, &KnownRooms::new())
+            .await
+            .unwrap();
+        let second = second.extensions.to_device.unwrap();
+        assert_eq!(second.events.len(), 1);
+        let event = serde_json::to_value(&second.events[0]).unwrap();
+        assert_eq!(event["type"], "m.key.verification.mac");
+        body.extensions.to_device.since = Some(second.next_batch);
+        let acked = sync_events(&user, &device, idle, &body, &KnownRooms::new())
+            .await
+            .unwrap();
+        assert!(acked.is_empty_for_long_poll());
+        assert!(acked.extensions.to_device.unwrap().events.is_empty());
+
+        for invalid in [
+            "invalid".to_owned(),
+            "-1".to_owned(),
+            (idle + 1).to_string(),
+        ] {
+            body.extensions.to_device.since = Some(invalid);
+            assert!(
+                sync_events(&user, &device, idle, &body, &KnownRooms::new())
+                    .await
+                    .is_err()
+            );
+        }
+    }
 
     fn rid(s: &str) -> OwnedRoomId {
         RoomId::parse(s).unwrap().to_owned()

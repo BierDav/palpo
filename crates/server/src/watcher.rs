@@ -317,6 +317,8 @@ pub(crate) struct WatchSnapshot {
     #[diesel(sql_type = diesel::sql_types::BigInt)]
     receipt_sn: i64,
     #[diesel(sql_type = diesel::sql_types::BigInt)]
+    notification_sn: i64,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
     presence_sn: i64,
     #[diesel(sql_type = diesel::sql_types::BigInt)]
     inbox_id: i64,
@@ -352,6 +354,7 @@ impl WatchSnapshot {
     fn has_updates_since(&self, previous: &Self) -> bool {
         self.typing_sn > previous.typing_sn
             || self.receipt_sn > previous.receipt_sn
+            || self.notification_sn > previous.notification_sn
             || self.presence_sn > previous.presence_sn
             || self.inbox_id > previous.inbox_id
             || self.key_change_sn > previous.key_change_sn
@@ -398,6 +401,7 @@ pub(crate) async fn load_watch_snapshot(
         )
         SELECT
           COALESCE((SELECT MAX(sn) FROM event_receipts WHERE room_id IN (SELECT room_id FROM joined_rooms) AND (ty <> 'm.read.private' OR user_id = $1)), 0) AS receipt_sn,
+          COALESCE((SELECT MAX(sn) FROM event_receipts_notification_cursors WHERE user_id = $1), 0) AS notification_sn,
           COALESCE((SELECT MAX(occur_sn) FROM user_presences WHERE user_id = $1 OR user_id IN (SELECT user_id FROM shared_users)), 0) AS presence_sn,
           COALESCE((SELECT MAX(occur_sn) FROM room_typings WHERE room_id IN (SELECT room_id FROM joined_rooms)), 0) AS typing_sn,
           COALESCE((SELECT MAX(id) FROM device_inboxes WHERE user_id = $1 AND device_id = $2), 0) AS inbox_id,
@@ -476,6 +480,9 @@ async fn watch_from_ref(
 
     ensure_listener_started();
     let mut wakeup_rx = subscribe_wakeup();
+    // Same-process count changes (push actions evaluated after publication)
+    // advance only the notification cursor, which no NOTIFY trigger watches.
+    let mut local_rx = crate::data::sync_watch::subscribe();
     let deadline = tokio::time::Instant::now() + DEFAULT_MAX_WATCH_DURATION;
     let mut woken_by_notify = false;
     let mut spurious_cooldown: Option<Duration> = None;
@@ -488,6 +495,7 @@ async fn watch_from_ref(
         // NOTIFY arriving concurrently with load_watch_snapshot resolves wakeup_rx.changed()
         // immediately instead of waiting for the fallback sleep.
         let seen_state = *wakeup_rx.borrow_and_update();
+        local_rx.borrow_and_update();
 
         if load_watch_snapshot(user_id, device_id, profile_updates)
             .await?
@@ -544,6 +552,14 @@ async fn watch_from_ref(
                         woken_by_notify = true;
                         break;
                     }
+                }
+                changed = local_rx.changed() => {
+                    if crate::SHUTDOWN.load(Ordering::Acquire) || changed.is_err() {
+                        return Ok(false);
+                    }
+                    local_rx.borrow_and_update();
+                    woken_by_notify = true;
+                    break;
                 }
                 _ = tokio::time::sleep_until(sleep_deadline) => {
                     if crate::SHUTDOWN.load(Ordering::Acquire) {
@@ -724,6 +740,108 @@ mod tests {
 #[cfg(test)]
 mod database_tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
+    async fn database_watch_wakes_for_committed_writes_and_response_races() {
+        crate::test_database::init();
+        let user: OwnedUserId = "@watch_notify:example.org".try_into().unwrap();
+        let device: &DeviceId = "NOTIFY".into();
+        let baseline = load_watch_snapshot(&user, device, false).await.unwrap();
+        // Model a key committed after the first response was built but before watch().
+        crate::data::user::device::add_to_device_event(
+            &user,
+            &user,
+            device,
+            "m.key.verification.key",
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                watch_from(&user, device, false, None, baseline),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+        );
+
+        let baseline = load_watch_snapshot(&user, device, false).await.unwrap();
+        let waiting = watch_from(&user, device, false, None, baseline);
+        tokio::pin!(waiting);
+        // Let the first snapshot check finish; the fallback poll is seconds away.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut waiting)
+                .await
+                .is_err()
+        );
+        // Client sendToDevice uses the batch/idempotency transaction path.
+        crate::data::room::transaction_id::commit_to_device_transaction(
+            &crate::data::room::NewDbEventIdempotent {
+                txn_id: "watch_sas_mac".into(),
+                user_id: user.clone(),
+                device_id: Some("DESKTOP".into()),
+                room_id: None,
+                event_id: None,
+                created_at: crate::core::UnixMillis::now(),
+                endpoint: "sendToDevice/m.key.verification.mac".into(),
+            },
+            &[crate::data::user::device::NewDbDeviceInbox {
+                user_id: user.clone(),
+                device_id: device.to_owned(),
+                json_data: serde_json::json!({"type": "m.key.verification.mac", "sender": user, "content": {}}),
+                created_at: 0,
+            }],
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), &mut waiting)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
+    async fn database_watch_wakes_for_typing_start_and_stop() {
+        crate::test_database::init();
+        let user: OwnedUserId = "@watch_typing:example.org".try_into().unwrap();
+        let peer: OwnedUserId = "@watch_typist:example.org".try_into().unwrap();
+        let room: OwnedRoomId = "!watch_typing:example.org".try_into().unwrap();
+        let device: &DeviceId = "TYPING".into();
+        diesel::sql_query("INSERT INTO room_users (event_id,event_sn,room_id,user_id,user_server_id,sender_id,membership,created_at) VALUES ('$watch-typing-member',1,'!watch_typing:example.org','@watch_typing:example.org','example.org','@watch_typing:example.org','join',0)")
+            .execute(&mut crate::data::db()).await.unwrap();
+        for typing in [true, false] {
+            let baseline = load_watch_snapshot(&user, device, false).await.unwrap();
+            let waiting = watch_from(&user, device, false, None, baseline);
+            tokio::pin!(waiting);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut waiting)
+                    .await
+                    .is_err()
+            );
+            if typing {
+                crate::data::room::typing::upsert_typing(&room, &peer, 999999)
+                    .await
+                    .unwrap();
+            } else {
+                crate::data::room::typing::stop_typing(&room, &peer, 1)
+                    .await
+                    .unwrap();
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), &mut waiting)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            );
+        }
+    }
 
     #[tokio::test]
     #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]

@@ -116,6 +116,20 @@ fn inbox_stream_lock_key(user_id: &UserId, device_id: &DeviceId) -> String {
 // Serialize one inbox's sequence allocation with its sync snapshots across every Palpo process.
 // PostgreSQL sequences advance before the surrounding transaction commits, so readers must
 // take the same database-backed lock before publishing a cursor based on `occur_sn_seq`.
+/// [`lock_inbox_stream`] for [`crate::stream_lock::locked_stream_sn`], in the same order.
+pub fn inbox_stream_locks(
+    user_id: &UserId,
+    device_id: &DeviceId,
+) -> [crate::stream_lock::StreamLock; 2] {
+    [
+        crate::stream_lock::StreamLock::SharedPair(INBOX_BATCH_STREAM_LOCK_NAMESPACE, 0),
+        crate::stream_lock::StreamLock::ExclusiveHashed {
+            scope: inbox_stream_lock_key(user_id, device_id),
+            namespace: INBOX_STREAM_LOCK_NAMESPACE,
+        },
+    ]
+}
+
 /// Lock one device inbox while allocating or snapshotting its stream position.
 ///
 /// Public for the server's combined `/sync` snapshot, which must hold this lock together
@@ -779,6 +793,7 @@ pub async fn add_to_device_event(
         })
         .await?;
 
+    crate::sync_watch::notify();
     Ok(())
 }
 

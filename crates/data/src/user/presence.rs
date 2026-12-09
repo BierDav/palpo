@@ -151,6 +151,11 @@ pub async fn lock_presence_stream(conn: &mut AsyncPgConnection) -> DataResult<()
     Ok(())
 }
 
+/// [`lock_presence_stream_shared`] for [`crate::stream_lock::locked_stream_sn`].
+pub fn presence_stream_shared_lock() -> crate::stream_lock::StreamLock {
+    crate::stream_lock::StreamLock::Shared(PRESENCE_STREAM_LOCK)
+}
+
 /// Shared form of [`lock_presence_stream`] for readers taking a cursor snapshot.
 ///
 /// Public so the server's `/sync` snapshot can hold it together with its other stream
@@ -169,26 +174,20 @@ pub async fn lock_presence_stream_shared(conn: &mut AsyncPgConnection) -> DataRe
 pub async fn curr_sn_after_presence_writes(
     device: Option<(&UserId, &DeviceId)>,
 ) -> DataResult<i64> {
-    connect()
-        .transaction::<_, crate::DataError, _>(async |conn| {
-            lock_presence_stream_shared(conn).await?;
-            crate::room::typing::lock_typing_stream_shared(conn).await?;
-            if let Some((user, device)) = device {
-                super::device::lock_inbox_stream(conn, user, device).await?;
-            }
-            super::key::lock_key_change_snapshot(conn).await?;
-            if let Some((user, _)) = device {
-                super::lock_account_data_snapshot(conn, user).await?;
-            }
-            Ok(
-                diesel::dsl::sql::<diesel::sql_types::BigInt>(
-                    "SELECT last_value FROM occur_sn_seq",
-                )
-                .get_result(conn)
-                .await?,
-            )
-        })
-        .await
+    use crate::stream_lock::locked_stream_sn;
+
+    let mut locks = vec![
+        presence_stream_shared_lock(),
+        crate::room::typing::typing_stream_shared_lock(),
+    ];
+    if let Some((user, device)) = device {
+        locks.extend(super::device::inbox_stream_locks(user, device));
+    }
+    locks.push(super::key::key_change_snapshot_lock());
+    if let Some((user, _)) = device {
+        locks.push(super::account_data_snapshot_lock(user));
+    }
+    locked_stream_sn(&locks).await
 }
 
 /// Change only the position, preserving concurrently updated status and timestamps.
