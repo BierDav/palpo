@@ -34,6 +34,15 @@ address = "0.0.0.0:8008"
 url = "postgresql://postgres:fixture@{database}:5432/palpo"
 [federation]
 enable = false
+# Upstream rate-limits createRoom and other high-cost POSTs with rc_message
+# (#763), and GETs with rc_read (#749). The fixture creates 390 rooms and
+# polls in one burst.
+[rc_message]
+per_second = 1000.0
+burst = 1000
+[rc_read]
+per_second = 1000.0
+burst = 1000
 '''
     docker("run", "-d", "--name", server, "--network", name,
            "-e", "PALPO_CONFIG=/var/palpo/palpo.toml", "--entrypoint", "/bin/sh", image,
