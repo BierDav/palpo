@@ -7,19 +7,16 @@
 //!
 //! The sections are ordered so that storage I/O outside the fence stays safe:
 //!
-//! - Deletion first records a marker in `media_deletions` (fenced), then deletes
-//!   the stored objects (unfenced), then removes the thumbnail rows, metadata and
-//!   marker in one fenced transaction. A storage failure leaves metadata, rows and
-//!   the marker in place, so the deletion can be retried.
-//! - Thumbnail publication writes its object under a fresh ID first (unfenced),
-//!   then inserts the row in a fenced transaction that refuses while a deletion is
-//!   pending or, for local media, once the original's metadata is gone. A refused
-//!   or losing publisher deletes its own object. A row is therefore never inserted
-//!   after its media's deletion started, and an object written before the marker
-//!   is removed by the deletion's storage pass.
-//! - Upload publication claims the reservation (fenced), writes the object
-//!   (unfenced) and publishes the metadata only while the claim is still held
-//!   (fenced). See `upload.rs`.
+//! - Deletion first records a marker in `media_deletions` (fenced), then deletes the stored objects
+//!   (unfenced), then removes the thumbnail rows, metadata and marker in one fenced transaction. A
+//!   storage failure leaves metadata, rows and the marker in place, so the deletion can be retried.
+//! - Thumbnail publication writes its object under a fresh ID first (unfenced), then inserts the
+//!   row in a fenced transaction that refuses while a deletion is pending or, for local media, once
+//!   the original's metadata is gone. A refused or losing publisher deletes its own object. A row
+//!   is therefore never inserted after its media's deletion started, and an object written before
+//!   the marker is removed by the deletion's storage pass.
+//! - Upload publication claims the reservation (fenced), writes the object (unfenced) and publishes
+//!   the metadata only while the claim is still held (fenced). See `upload.rs`.
 //!
 //! Waiting never fails with a statement timeout and never pins a connection:
 //! waiters in this process queue on an in-process mutex per media, and the
