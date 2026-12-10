@@ -25,7 +25,9 @@ use uuid::Uuid;
 use crate::core::UnixMillis;
 use crate::core::client::media::*;
 use crate::core::identifiers::*;
-use crate::data::media::{DbMetadata, DbThumbnail, NewDbMetadata, NewDbThumbnail};
+#[cfg(test)]
+use crate::data::media::NewDbThumbnail;
+use crate::data::media::{DbMetadata, DbThumbnail, NewDbMetadata};
 #[cfg(test)]
 use crate::data::schema::*;
 use crate::exts::*;
