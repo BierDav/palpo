@@ -496,43 +496,30 @@ async fn get_thumbnail_inner(
         ..
     })) = crate::data::media::get_metadata(&args.server_name, &args.media_id).await
     {
-        // Generate a thumbnail: read original image from storage
-        let image_key = media_storage_key(&args.server_name, &args.media_id);
+        // Generate a thumbnail from the stored original. Concurrent requests share
+        // one generation; caching it in storage does not delay the response.
         let ct = content_type
             .as_deref()
             .unwrap_or("application/octet-stream");
-
-        let (thumbnail_bytes, image_data) =
-            crate::media::thumbnail::render_stored(&image_key, width, height, crop).await?;
-        if let Some(thumbnail_bytes) = thumbnail_bytes {
-            // Save thumbnail in database so we don't have to generate it again next time
-            let _thumbnail_id = crate::media::publish_thumbnail(
-                NewDbThumbnail {
-                    media_id: args.media_id.clone(),
-                    origin_server: args.server_name.clone(),
-                    content_type: Some("image/png".to_owned()),
-                    disposition_type: None,
-                    file_size: thumbnail_bytes.len() as i64,
-                    width: width as i32,
-                    height: height as i32,
-                    resize_method: args.method.clone().unwrap_or_default().to_string(),
-                    created_at: UnixMillis::now(),
-                },
-                &thumbnail_bytes,
-            )
-            .await?;
-
-            // Return the newly generated thumbnail without re-reading storage
+        let generated = crate::media::thumbnail::generate(
+            &args.server_name,
+            &args.media_id,
+            width,
+            height,
+            crop,
+            args.method.clone().unwrap_or_default().to_string(),
+        )
+        .await?;
+        if let Some(thumbnail_bytes) = &generated.thumbnail {
             apply_download_headers(res, "image/png", None)?;
             res.add_header(CONTENT_LENGTH, thumbnail_bytes.len().to_string(), true)?;
-            res.body = ResBody::Once(thumbnail_bytes.into());
-            return Ok(());
+            res.body = ResBody::Once(thumbnail_bytes.clone());
         } else {
             // Couldn't parse file to generate thumbnail, send original
             apply_download_headers(res, ct, None)?;
-            res.body = ResBody::Once(image_data.into());
-            return Ok(());
+            res.body = ResBody::Once(generated.original.clone());
         }
+        return Ok(());
     }
 
     if args.server_name.is_remote() && args.allow_remote {

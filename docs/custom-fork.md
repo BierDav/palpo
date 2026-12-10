@@ -155,3 +155,37 @@ recycling was tried: a backend that PostgreSQL has just terminated still looks
 open until the connection task has polled the closed socket, so the next query
 could get it and fail. `observability_tests` reproduces this, and no check
 short of a round trip makes it deterministic.
+
+On 2026-12-10 the media fence stopped spanning object-storage I/O. Thumbnail
+cache checks, thumbnail publication and reserved uploads took a coordination
+connection, opened a transaction with `pg_advisory_xact_lock` and kept it open
+across S3 reads and writes. When SeaweedFS stalled, those sessions sat idle in
+transaction for minutes. Other requests for the same media blocked in the lock
+statement until the 30 s `db.statement_timeout` (Palpo's default, applied by the
+pool to every connection) cancelled it, so Element X saw broken thumbnails and
+bridge uploads failed with HTTP 500 after about 30 s. Each waiter also pinned a
+coordination connection that room-event publication needs.
+
+The fence (`media/coordination.rs`) now covers only short database sections:
+
+- Deletion writes a marker to `media_deletions` (migration
+  `2026-12-10-000001`), deletes the objects without the fence, then removes the
+  thumbnail rows, metadata and marker in one fenced transaction. A failed storage
+  pass leaves the marker and metadata for the retry.
+- Thumbnail publication writes its object under a fresh ID, then inserts the row
+  in a fenced transaction that refuses while a deletion is pending or, for local
+  media, once the original's metadata is gone. A refused or losing publisher
+  removes its own object. Serving a cached thumbnail takes no fence at all.
+- Reserved uploads claim the reservation (`publishing_token`, a 30 minute
+  lease), write the object without a transaction (at most 10 minutes), and
+  publish the metadata only while the claim is held. A concurrent retry waits for
+  the claim instead of a database lock.
+- Waiters queue on an in-process mutex per media; the database lock is taken
+  with `pg_try_advisory_xact_lock` and retried between short transactions, so
+  waiting neither hits the statement timeout nor pins a connection.
+
+Concurrent requests for the same thumbnail in one process share one read and
+rendering, and the response no longer waits for the thumbnail to be cached.
+The `database_` regressions cover a publication landing after the deletion's
+storage pass, a failed deletion, waiting past the statement timeout, cache hits
+during a held fence, and a stalled upload write holding no lock.
