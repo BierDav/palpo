@@ -4,7 +4,6 @@ use mime::Mime;
 use palpo_core::http_headers::ContentDispositionType;
 use salvo::prelude::*;
 
-use crate::core::UnixMillis;
 use crate::core::federation::media::*;
 use crate::data::media::*;
 use crate::media::{media_storage_key, thumbnail_storage_key};
@@ -158,36 +157,25 @@ pub async fn get_thumbnail(
         ..
     })) = crate::data::media::get_metadata(server_name, &args.media_id).await
     {
-        // Generate a thumbnail: read original from storage
-        let image_key = media_storage_key(server_name, &args.media_id);
-
-        let (thumbnail_bytes, image_data) =
-            crate::media::thumbnail::render_stored(&image_key, width, height, crop).await?;
-        if let Some(thumbnail_bytes) = thumbnail_bytes {
-            // Save thumbnail in database so we don't have to generate it again next time
-            crate::media::publish_thumbnail(
-                NewDbThumbnail {
-                    media_id: args.media_id.clone(),
-                    origin_server: server_name.to_owned(),
-                    content_type: Some("image/png".to_owned()),
-                    disposition_type: None,
-                    file_size: thumbnail_bytes.len() as i64,
-                    width: width as i32,
-                    height: height as i32,
-                    resize_method: args.method.clone().unwrap_or_default().to_string(),
-                    created_at: UnixMillis::now(),
-                },
-                &thumbnail_bytes,
-            )
-            .await?;
-
+        // Generate a thumbnail from the stored original. Concurrent requests share
+        // one generation; caching it in storage does not delay the response.
+        let generated = crate::media::thumbnail::generate(
+            server_name,
+            &args.media_id,
+            width,
+            height,
+            crop,
+            args.method.clone().unwrap_or_default().to_string(),
+        )
+        .await?;
+        if let Some(thumbnail_bytes) = &generated.thumbnail {
             let content_disposition = make_content_disposition(
                 Some(ContentDispositionType::Inline),
                 content_type.as_deref(),
                 None,
             );
             let content = Content {
-                file: thumbnail_bytes,
+                file: thumbnail_bytes.to_vec(),
                 content_type: Some("image/png".to_owned()),
                 content_disposition: Some(content_disposition),
             };
@@ -200,7 +188,7 @@ pub async fn get_thumbnail(
         } else {
             let content_disposition = make_content_disposition(None, content_type.as_deref(), None);
             let content = Content {
-                file: image_data,
+                file: generated.original.to_vec(),
                 content_type,
                 content_disposition: Some(content_disposition),
             };
