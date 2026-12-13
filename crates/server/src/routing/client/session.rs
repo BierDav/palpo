@@ -7,7 +7,7 @@ use cookie::time::Duration as CookieDuration;
 use diesel::{ExpressionMethods, QueryDsl};
 use horme::RunQueryDsl;
 use palpo_data::user::set_display_name;
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -57,7 +57,8 @@ pub fn authed_router() -> Router {
 /// #GET /_matrix/client/r0/login
 /// Get the supported login types of this server. One of these should be used as the `type` field
 /// when logging in.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn login_types(_aa: AuthArgs) -> JsonResult<LoginTypesResBody> {
     let conf = config::get();
     let delegated_auth = conf.enabled_delegated_auth();
@@ -131,7 +132,8 @@ fn supported_login_flows(
 ///
 /// Note: You can use [`GET /_matrix/client/r0/login`](fn.get_supported_versions_route.html) to see
 /// supported login types.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn login(
     aa: AuthArgs,
     body: JsonBody<LoginReqBody>,
@@ -316,11 +318,6 @@ async fn login(
         }
     };
 
-    let user = data::user::get_user(&user_id)
-        .await
-        .map_err(|_| MatrixError::forbidden("User not found.", None))?;
-    user::ensure_account_usable(&user)?;
-
     // Generate new device id if the user didn't specify one
     let device_id = body
         .device_id
@@ -330,69 +327,27 @@ async fn login(
     // Generate a new token for the device
     let access_token = utils::random_string(TOKEN_LENGTH);
 
-    let (refresh_token, refresh_token_id) = if body.refresh_token {
-        let refresh_token = utils::random_string(TOKEN_LENGTH);
-        let expires_at = UnixMillis::now().get() + crate::config::get().refresh_token_ttl;
-        let ultimate_session_expires_at =
-            UnixMillis::now().get() + crate::config::get().session_ttl;
-        let refresh_token_id = data::user::device::set_refresh_token(
-            &user_id,
-            &device_id,
-            &refresh_token,
-            expires_at,
-            ultimate_session_expires_at,
-        )
-        .await?;
-        (Some(refresh_token), Some(refresh_token_id))
-    } else {
-        data::user::device::delete_refresh_tokens(&user_id, &device_id).await?;
-        (None, None)
-    };
-
-    // Determine if device_id was provided and exists in the db for this user
-    if data::user::device::is_device_exists(&user_id, &device_id).await? {
-        data::user::device::set_access_token(&user_id, &device_id, &access_token, refresh_token_id)
-            .await?;
-    } else {
-        data::user::device::create_device(
-            &user_id,
-            &device_id,
-            &access_token,
-            body.initial_device_display_name.clone(),
-            Some(req.remote_addr().to_string()),
-        )
-        .await?;
-    }
-
-    let access_expiry = if refresh_token.is_some() {
-        let expiry = UnixMillis(
-            UnixMillis::now()
-                .get()
-                .saturating_add(config::get().access_token_ttl)
-                .min(
-                    UnixMillis::now()
-                        .get()
-                        .saturating_add(config::get().session_ttl),
-                ),
-        );
-        diesel::update(
-            user_access_tokens::table
-                .filter(user_access_tokens::user_id.eq(&user_id))
-                .filter(user_access_tokens::device_id.eq(&device_id)),
-        )
-        .set((
-            user_access_tokens::expires_at.eq(Some(expiry)),
-            user_access_tokens::refresh_token_id.eq(refresh_token_id),
-        ))
-        .execute(&mut data::db())
-        .await?;
-        data::user::invalidate_user(&user_id);
-        Some(Duration::from_millis(
-            expiry.get().saturating_sub(UnixMillis::now().get()),
-        ))
-    } else {
-        None
-    };
+    let refresh_token = body
+        .refresh_token
+        .then(|| utils::random_string(TOKEN_LENGTH));
+    let refresh = refresh_token
+        .as_deref()
+        .map(|token| data::user::device::LoginRefresh {
+            token,
+            access_token_ttl: config::get().access_token_ttl,
+            refresh_token_ttl: config::get().refresh_token_ttl,
+            session_ttl: config::get().session_ttl,
+        });
+    let access_expiry = data::user::device::issue_session(
+        &user_id,
+        &device_id,
+        &access_token,
+        body.initial_device_display_name.clone(),
+        Some(req.remote_addr().to_string()),
+        refresh,
+    )
+    .await?
+    .map(|expiry| Duration::from_millis(expiry.get().saturating_sub(UnixMillis::now().get())));
 
     tracing::info!("{} logged in", user_id);
 
@@ -543,8 +498,7 @@ async fn delegated_password_login(
         .into());
     }
     verify_delegated_login_token(&delegated.access_token, &delegated_user_id, &device_id).await?;
-    data::user::device::delete_access_tokens(&delegated_user_id, &device_id).await?;
-    data::user::device::delete_refresh_tokens(&delegated_user_id, &device_id).await?;
+    data::user::device::clear_local_session(&delegated_user_id, &device_id).await?;
 
     tracing::info!(
         "{} logged in with delegated password auth",
@@ -631,7 +585,8 @@ async fn verify_delegated_login_token(
 /// to log in with the m.login.token flow.
 ///
 /// <https://spec.matrix.org/v1.13/client-server-api/#post_matrixclientv1loginget_token>
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_access_token(
     _aa: AuthArgs,
     req: &mut Request,
@@ -702,7 +657,8 @@ async fn get_access_token(
 /// - Forgets to-device events
 /// - Triggers device list updates
 /// - With delegated auth: revokes the OAuth2 token at the auth provider
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn logout(aa: AuthArgs, depot: &mut Depot) -> EmptyResult {
     let Ok(authed) = depot.authed_info() else {
         return empty_ok();
@@ -757,6 +713,174 @@ async fn revoke_delegated_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
+    async fn database_login_commits_one_complete_device_session_or_rolls_back() {
+        use data::user::device::{
+            LoginRefresh, clear_local_session, create_device, get_device, is_device_exists,
+            issue_session,
+        };
+        use data::user::{DbAccessToken, DbRefreshToken, authenticate_token};
+
+        crate::test_database::init();
+        let user = UserId::parse("@session-issuance:login.example").unwrap();
+        data::user::create_user(&NewDbUser {
+            id: user.clone(),
+            localpart: user.localpart().into(),
+            server_name: user.server_name().to_owned(),
+            is_local: true,
+            ty: None,
+            is_admin: false,
+            is_guest: false,
+            appservice_id: None,
+            created_at: UnixMillis::now(),
+        })
+        .await
+        .unwrap();
+
+        let device = OwnedDeviceId::from("EXISTING");
+        let new_device = OwnedDeviceId::from("NEW");
+        let refresh = |token| {
+            Some(LoginRefresh {
+                token,
+                access_token_ttl: 120_000,
+                refresh_token_ttl: 180_000,
+                session_ttl: 60_000,
+            })
+        };
+        let deadline = issue_session(
+            &user,
+            &device,
+            "session-original",
+            Some("original name".into()),
+            Some("192.0.2.1".into()),
+            refresh("session-refresh"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let read_access = async || {
+            user_access_tokens::table
+                .filter(user_access_tokens::user_id.eq(&user))
+                .filter(user_access_tokens::device_id.eq(&device))
+                .first::<DbAccessToken>(&mut data::db())
+                .await
+                .unwrap()
+        };
+        let read_refresh = async || {
+            user_refresh_tokens::table
+                .filter(user_refresh_tokens::user_id.eq(&user))
+                .load::<DbRefreshToken>(&mut data::db())
+                .await
+                .unwrap()
+        };
+        let original = read_access().await;
+        let rows = read_refresh().await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(original.refresh_token_id, Some(rows[0].id));
+        assert_eq!(original.expires_at, Some(deadline));
+        assert_eq!(rows[0].expires_at, deadline.get() as i64);
+        assert_eq!(rows[0].ultimate_session_expires_at, deadline.get() as i64);
+
+        // Force a unique violation in the last write, after device and refresh changes.
+        issue_session(
+            &user,
+            &OwnedDeviceId::from("OTHER"),
+            "session-taken",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        for target in [&device, &new_device] {
+            assert!(
+                issue_session(
+                    &user,
+                    target,
+                    "session-taken",
+                    None,
+                    None,
+                    refresh("session-aborted"),
+                )
+                .await
+                .is_err()
+            );
+        }
+        assert!(
+            create_device(&user, &new_device, "session-taken", None, None)
+                .await
+                .is_err()
+        );
+        assert!(!is_device_exists(&user, &new_device).await.unwrap());
+        let remaining = read_refresh().await;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, rows[0].id);
+        assert_eq!(remaining[0].token, rows[0].token);
+        let unchanged = read_access().await;
+        assert_eq!(unchanged.token, original.token);
+        assert_eq!(unchanged.refresh_token_id, original.refresh_token_id);
+        assert_eq!(unchanged.expires_at, original.expires_at);
+
+        let cache_ttl = Duration::from_secs(30);
+        assert!(
+            authenticate_token("session-original", cache_ttl)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let plain = issue_session(
+            &user,
+            &device,
+            "session-plain",
+            Some("replacement".into()),
+            Some("192.0.2.2".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(plain.is_none());
+        assert!(
+            authenticate_token("session-original", cache_ttl)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            authenticate_token("session-plain", cache_ttl)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let metadata = get_device(&user, &device).await.unwrap();
+        assert_eq!(metadata.display_name.as_deref(), Some("original name"));
+        assert_eq!(metadata.last_seen_ip.as_deref(), Some("192.0.2.1"));
+        let current = read_access().await;
+        assert_eq!(current.refresh_token_id, None);
+        assert_eq!(current.expires_at, None);
+        assert!(read_refresh().await.is_empty());
+
+        issue_session(
+            &user,
+            &device,
+            "session-local",
+            None,
+            None,
+            refresh("local-refresh"),
+        )
+        .await
+        .unwrap();
+        clear_local_session(&user, &device).await.unwrap();
+        assert!(read_refresh().await.is_empty());
+        assert!(
+            authenticate_token("session-local", cache_ttl)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(is_device_exists(&user, &device).await.unwrap());
+    }
 
     fn test_appservice_info() -> crate::appservice::RegistrationInfo {
         use crate::core::appservice::{Namespace, Namespaces, Registration};
@@ -1153,7 +1277,8 @@ mod tests {
 ///
 /// Note: This is equivalent to calling [`GET /_matrix/client/r0/logout`](fn.logout_route.html)
 /// from each device of this user.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn logout_all(_aa: AuthArgs, depot: &mut Depot) -> EmptyResult {
     let Ok(authed) = depot.authed_info() else {
         return empty_ok();
@@ -1164,7 +1289,8 @@ async fn logout_all(_aa: AuthArgs, depot: &mut Depot) -> EmptyResult {
     empty_ok()
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn refresh_access_token(
     body: JsonBody<RefreshTokenReqBody>,
     req: &mut Request,
@@ -1539,7 +1665,8 @@ struct DelegatedSsoTokenResponse {
 
 /// Complete legacy Matrix SSO via Palpo, then return a short-lived login token
 /// to the Matrix client. The client's redirectUrl is never sent to Pasion.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn delegated_sso_callback(req: &mut Request, res: &mut Response) -> AppResult<()> {
     let state = req
         .query::<String>("state")
@@ -1675,7 +1802,8 @@ fn default_oidc_provider(oidc: &config::OidcConfig) -> Result<String, MatrixErro
         .ok_or_else(|| MatrixError::not_found("SSO is not enabled on this server"))
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn redirect(_aa: AuthArgs, req: &mut Request, res: &mut Response) -> AppResult<()> {
     let conf = config::get();
     let redirect_url = get_redirect_url(req)?;
@@ -1712,7 +1840,8 @@ async fn redirect(_aa: AuthArgs, req: &mut Request, res: &mut Response) -> AppRe
     Ok(())
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn provider_url(
     _aa: AuthArgs,
     idp_id: PathParam<String>,
