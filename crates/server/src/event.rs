@@ -9,9 +9,11 @@ mod outlier;
 pub mod search;
 pub mod sticky;
 use std::collections::BTreeSet;
+use std::sync::{LazyLock, Mutex};
 
 use diesel::prelude::*;
 use horme::{OptionalExtension as _, RunQueryDsl};
+use lru_cache::LruCache;
 pub use outlier::*;
 
 use crate::core::identifiers::*;
@@ -131,13 +133,31 @@ pub async fn get_historic_token_by_sn(event_sn: Seqnum) -> AppResult<BatchToken>
         .map_err(Into::into)
 }
 
+/// `event_sn -> event_id` for compressed state entries. An event's sequence
+/// number is assigned once when its point is stored and never reused, so a
+/// found id stays correct. State lookups resolve every compressed entry through
+/// this, which made it one of the most frequent statements.
+static EVENT_ID_BY_SN_CACHE: LazyLock<Mutex<LruCache<Seqnum, OwnedEventId>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(200_000)));
+
 pub async fn get_event_id_by_sn(event_sn: Seqnum) -> AppResult<OwnedEventId> {
-    event_points::table
+    if let Some(event_id) = EVENT_ID_BY_SN_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(&event_sn)
+    {
+        return Ok(event_id.clone());
+    }
+    let event_id = event_points::table
         .filter(event_points::event_sn.eq(event_sn))
         .select(event_points::event_id)
         .first::<OwnedEventId>(&mut crate::data::db())
-        .await
-        .map_err(Into::into)
+        .await?;
+    EVENT_ID_BY_SN_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(event_sn, event_id.clone());
+    Ok(event_id)
 }
 
 pub async fn get_event_for_timestamp(
