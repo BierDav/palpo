@@ -51,6 +51,8 @@ pub mod typing;
 pub mod user;
 pub use current::*;
 pub mod push_action;
+#[cfg(test)]
+mod state_lookup_cache_tests;
 pub mod thread;
 pub use state::get_room_frame_id as get_frame_id;
 
@@ -761,10 +763,28 @@ pub async fn get_power_levels_event_content(
     .await
 }
 
+/// A room's type is fixed by its create event. Sliding-sync list filters
+/// (`room_types`, `not_room_types`) ask for it for every room on every pass.
+static ROOM_TYPE_CACHE: LazyLock<Mutex<LruCache<OwnedRoomId, Option<RoomType>>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(50_000)));
+
 pub async fn get_room_type(room_id: &RoomId) -> AppResult<Option<RoomType>> {
-    get_state_content::<RoomCreateEventContent>(room_id, &StateEventType::RoomCreate, "", None)
-        .await
-        .map(|c| c.room_type)
+    if let Some(room_type) = ROOM_TYPE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(room_id)
+    {
+        return Ok(room_type.clone());
+    }
+    let room_type =
+        get_state_content::<RoomCreateEventContent>(room_id, &StateEventType::RoomCreate, "", None)
+            .await?
+            .room_type;
+    ROOM_TYPE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(room_id.to_owned(), room_type.clone());
+    Ok(room_type)
 }
 
 pub async fn get_history_visibility(room_id: &RoomId) -> AppResult<HistoryVisibility> {
@@ -816,10 +836,30 @@ pub async fn get_encryption(room_id: &RoomId) -> AppResult<EventEncryptionAlgori
         .map(|content: RoomEncryptionEventContent| content.algorithm)
 }
 
+/// Rooms known to be encrypted. Encryption cannot be turned off again, so only
+/// the positive answer is cached.
+static ENCRYPTED_ROOMS: LazyLock<Mutex<LruCache<OwnedRoomId, ()>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(50_000)));
+
 pub async fn is_encrypted(room_id: &RoomId) -> bool {
-    get_state(room_id, &StateEventType::RoomEncryption, "", None)
+    if ENCRYPTED_ROOMS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(room_id)
+        .is_some()
+    {
+        return true;
+    }
+    let encrypted = get_state(room_id, &StateEventType::RoomEncryption, "", None)
         .await
-        .is_ok()
+        .is_ok();
+    if encrypted {
+        ENCRYPTED_ROOMS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(room_id.to_owned(), ());
+    }
+    encrypted
 }
 
 /// Gets the room ID of the admin room

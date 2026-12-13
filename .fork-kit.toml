@@ -64,6 +64,17 @@ paths = ["crates/server/src/user/device_lists.rs", "crates/server/src/user/devic
 tests = ["batch_tests"]
 
 [[patch]]
+id = "state-lookup-caches"
+summary = "Process caches for immutable state lookups: field ids, event ids by sequence number, room types and enabled encryption"
+paths = [
+  "crates/server/src/event.rs",
+  "crates/server/src/room.rs",
+  "crates/server/src/room/state/field.rs",
+  "crates/server/src/room/state_lookup_cache_tests.rs",
+]
+tests = ["room::state_lookup_cache_tests::review_state_lookups_reuse_immutable_ids"]
+
+[[patch]]
 id = "sliding-sync-idle-window"
 summary = "Send new list positions and room data when a client grows its room list during an idle poll"
 paths = ["crates/server/src/sync_v5.rs", "crates/server/src/routing/client/sync_msc4186.rs"]

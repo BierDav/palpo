@@ -48,10 +48,15 @@ impl ShardedStateFieldCache {
             .insert(field.id, field);
     }
 
+    /// Clears this cache and the reverse `(event_ty, state_key) -> id` cache.
     pub fn clear(&self) {
         for shard in &self.shards {
             shard.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
+        STATE_FIELD_ID_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     pub fn len(&self) -> usize {
@@ -114,12 +119,46 @@ pub async fn get_fields(field_ids: &[i64]) -> AppResult<HashMap<i64, DbRoomState
     Ok(resolved)
 }
 
+/// `(event_ty, state_key) -> id`, the reverse of [`STATE_FIELD_CACHE`]. A field
+/// row is never updated or deleted, so a found id stays correct for the life of
+/// the process. Every single-state lookup (room name, type, encryption, a member
+/// event) resolves its field first; without this cache that is one statement,
+/// plus a pool checkout, per lookup. Misses are not cached: the field may be
+/// created later.
+static STATE_FIELD_ID_CACHE: LazyLock<Mutex<LruCache<(String, String), i64>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(100_000)));
+
+fn cached_field_id(event_ty: &StateEventType, state_key: &str) -> Option<i64> {
+    STATE_FIELD_ID_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(&(event_ty.to_string(), state_key.to_owned()))
+        .copied()
+}
+
+fn cache_field_id(event_ty: &StateEventType, state_key: &str, id: i64) {
+    STATE_FIELD_ID_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((event_ty.to_string(), state_key.to_owned()), id);
+}
+
 pub async fn get_field_id(event_ty: &StateEventType, state_key: &str) -> AppResult<i64> {
-    Ok(data::room::get_state_field_id(event_ty, state_key).await?)
+    if let Some(id) = cached_field_id(event_ty, state_key) {
+        return Ok(id);
+    }
+    let id = data::room::get_state_field_id(event_ty, state_key).await?;
+    cache_field_id(event_ty, state_key, id);
+    Ok(id)
 }
 
 pub async fn ensure_field_id(event_ty: &StateEventType, state_key: &str) -> AppResult<i64> {
-    Ok(data::room::ensure_state_field_id(event_ty, state_key).await?)
+    if let Some(id) = cached_field_id(event_ty, state_key) {
+        return Ok(id);
+    }
+    let id = data::room::ensure_state_field_id(event_ty, state_key).await?;
+    cache_field_id(event_ty, state_key, id);
+    Ok(id)
 }
 
 pub async fn ensure_field(
