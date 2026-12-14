@@ -716,6 +716,33 @@ pub async fn remove_json_utf8(
     }
 }
 
+/// Hold back the answer to a mutating request until its writes are as durable
+/// as PostgreSQL's `synchronous_commit` requires. With
+/// `db.defer_replication_wait`, the handler's commits only waited for the local
+/// WAL flush; one barrier here waits for the standbys on all of them at once.
+#[handler]
+pub async fn await_replication(
+    req: &mut Request,
+    depot: &mut Depot,
+    res: &mut Response,
+    ctrl: &mut FlowCtrl,
+) {
+    ctrl.call_next(req, depot, res).await;
+    if matches!(
+        *req.method(),
+        salvo::http::Method::GET
+            | salvo::http::Method::HEAD
+            | salvo::http::Method::OPTIONS
+            | salvo::http::Method::TRACE
+    ) {
+        return;
+    }
+    if let Err(error) = crate::data::replication_barrier().await {
+        tracing::error!(%error, path = %req.uri().path(), "replication barrier failed");
+        crate::AppError::from(error).write(req, depot, res).await;
+    }
+}
+
 #[handler]
 pub async fn default_accept_json(
     req: &mut Request,

@@ -56,6 +56,7 @@ pub mod prelude {
 
 pub fn matrix() -> Router {
     Router::new()
+        .hoop(hoops::await_replication)
         .hoop(hoops::ensure_accept)
         .hoop(hoops::ensure_content_type)
         .hoop(hoops::limit_size)
