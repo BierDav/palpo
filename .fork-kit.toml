@@ -90,3 +90,9 @@ paths = [
 id = "regression-suite"
 summary = "The fork's HTTP and Complement regressions"
 paths = ["tests/custom_idle_sync.py", "tests/README.md", "tests/complement/patches/**"]
+
+[[patch]]
+id = "s3-media-signing"
+summary = "Enable OpenDAL's S3 request signing provider with default features disabled"
+paths = ["Cargo.lock", "crates/server/Cargo.toml", "crates/server/src/storage.rs"]
+tests = ["storage::tests::s3_media_download_can_be_signed"]
