@@ -87,6 +87,21 @@ paths = [
 ]
 
 [[patch]]
+id = "deferred-replication-wait"
+summary = "db.defer_replication_wait: commit locally and wait for synchronous standbys once per mutating request and before outbound delivery"
+paths = [
+  "crates/data/src/config.rs",
+  "crates/data/src/lib.rs",
+  "crates/data/src/pool.rs",
+  "crates/data/src/pool/tests.rs",
+  "crates/server/src/hoops.rs",
+  "crates/server/src/routing.rs",
+  "crates/server/src/sending.rs",
+  "palpo-example.toml",
+]
+tests = ["deferred_replication_wait_commits_locally_until_a_barrier"]
+
+[[patch]]
 id = "regression-suite"
 summary = "The fork's HTTP and Complement regressions"
 paths = ["tests/custom_idle_sync.py", "tests/README.md", "tests/complement/patches/**"]

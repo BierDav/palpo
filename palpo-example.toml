@@ -813,6 +813,18 @@
 # Require TLS for both pools.
 # enforce_tls = false
 
+# Wait for synchronous standbys once per request instead of on every commit.
+#
+# With synchronous replication every commit waits a network round trip for
+# a standby, and appending one event takes about twenty commits. When this is
+# enabled, connections commit with `synchronous_commit = local`; before a
+# mutating request answers, and before events are delivered to appservices,
+# federation peers or push gateways, Palpo commits one WAL record with the
+# server's own setting. WAL is ordered, so once that record is replicated
+# every earlier write is too. Without synchronous standbys this changes
+# nothing.
+# defer_replication_wait = false
+
 # [delayed_events]
 
 # Allow scheduling MSC4140 delayed events.
