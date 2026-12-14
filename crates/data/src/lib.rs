@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use diesel::{Connection, PgConnection};
@@ -39,6 +40,7 @@ pub type DataResult<T> = Result<T, DataError>;
 pub static DIESEL_POOL: OnceLock<DieselPool> = OnceLock::new();
 pub static COORDINATION_POOL: OnceLock<DieselPool> = OnceLock::new();
 static INIT_LOCK: Mutex<()> = Mutex::new(());
+static DEFER_REPLICATION_WAIT: AtomicBool = AtomicBool::new(false);
 
 pub const MIGRATIONS: EmbeddedMigrations = embed_migrations!();
 
@@ -53,6 +55,7 @@ const MAX_DERIVED_COORDINATION_POOL_SIZE: usize = 16;
 pub struct PreparedDatabase {
     queries: DieselPool,
     coordination: DieselPool,
+    defer_replication_wait: bool,
 }
 
 impl PreparedDatabase {
@@ -88,6 +91,7 @@ impl PreparedDatabase {
         Ok(Self {
             queries,
             coordination,
+            defer_replication_wait: config.defer_replication_wait,
         })
     }
 
@@ -107,6 +111,7 @@ impl PreparedDatabase {
         COORDINATION_POOL
             .set(self.coordination)
             .map_err(|_| DataError::internal("coordination pool is already initialized"))?;
+        DEFER_REPLICATION_WAIT.store(self.defer_replication_wait, Ordering::Release);
         Ok(())
     }
 }
@@ -270,6 +275,35 @@ fn maybe_append_url_param(url: &mut Url, key: &str, value: &str) {
     }
 }
 
+/// Commits one WAL record with the server's own `synchronous_commit`, ignoring the
+/// session-level `local` that `db.defer_replication_wait` sets on pool connections.
+///
+/// The commit returns once the synchronous standbys hold its WAL, and WAL is
+/// ordered, so every commit that finished before this call is replicated too.
+/// `set_config(..., true)` scopes the setting to the statement's implicit
+/// transaction. A transactional logical message is the smallest write that
+/// produces a commit record; logical decoders ignore it unless asked for messages.
+const REPLICATION_BARRIER_SQL: &str = "SELECT set_config('synchronous_commit', \
+     (SELECT reset_val FROM pg_settings WHERE name = 'synchronous_commit'), true), \
+     pg_logical_emit_message(true, 'palpo.replication_barrier', '')";
+
+/// Wait until every write committed so far is as durable as the server's
+/// `synchronous_commit` requires. Without `db.defer_replication_wait`, each
+/// commit already waited, so this returns immediately.
+///
+/// Call it before acknowledging a write to a client or sending its effects to
+/// another system.
+pub async fn replication_barrier() -> DataResult<()> {
+    if !DEFER_REPLICATION_WAIT.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    diesel::sql_query(REPLICATION_BARRIER_SQL)
+        .execute(&mut crate::db())
+        .await
+        .map(|_| ())
+        .map_err(Into::into)
+}
+
 pub async fn next_sn() -> DataResult<Seqnum> {
     diesel::dsl::sql::<diesel::sql_types::BigInt>("SELECT nextval('occur_sn_seq')")
         .get_result::<Seqnum>(&mut crate::db())
@@ -306,6 +340,7 @@ mod migration_tests {
             connection_timeout: 0,
             statement_timeout: 0,
             enforce_tls: false,
+            defer_replication_wait: false,
         }
     }
 

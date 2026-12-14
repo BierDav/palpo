@@ -210,6 +210,7 @@ impl DieselPool {
         // formatted into the statement. `statement_timeout` is a `u64` clamped to
         // one hour, so no injection is possible.
         let statement_timeout = config.statement_timeout.min(3_600_000);
+        let defer_replication_wait = config.defer_replication_wait;
 
         let mut manager_config = ManagerConfig::default();
         manager_config.custom_setup = Box::new(move |url: &str| {
@@ -220,6 +221,14 @@ impl DieselPool {
                     .execute(&mut conn)
                     .await
                     .map_err(ConnectionError::CouldntSetupConfiguration)?;
+                if defer_replication_wait {
+                    // A session-level SET leaves the server's own value as the
+                    // reset value, which `replication_barrier` restores.
+                    diesel::sql_query("SET synchronous_commit = local")
+                        .execute(&mut conn)
+                        .await
+                        .map_err(ConnectionError::CouldntSetupConfiguration)?;
+                }
                 Ok(conn)
             }
             .boxed()
