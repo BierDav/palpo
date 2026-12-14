@@ -59,9 +59,9 @@ paths = [
 
 [[patch]]
 id = "device-lists-batching"
-summary = "One LATERAL query for device-list frames and a cache of decoded memberships"
-paths = ["crates/server/src/user/device_lists.rs", "crates/server/src/user/device_lists/**"]
-tests = ["batch_tests"]
+summary = "Statement-count regression test for upstream's batched device-list tracking (palpo-im/palpo#748)"
+paths = ["crates/server/src/user/device_lists.rs", "crates/server/src/user/device_lists/batch_tests.rs"]
+tests = ["user::device_lists::batch_tests::review_device_lists_batch_rooms_and_pin_changed_and_left"]
 
 [[patch]]
 id = "state-lookup-caches"
@@ -84,21 +84,6 @@ paths = [
   "crates/server/src/sync_v3/activity_review_tests.rs",
   "crates/server/src/sync_v3/protocol_contract_tests.rs",
   "crates/server/src/sync_v3/resource_review_tests.rs",
-]
-
-[[patch]]
-id = "appservice-authorization"
-summary = "Every homeserver-to-appservice request carries the Authorization: Bearer hs_token header"
-paths = [
-  "crates/server/src/appservice.rs",
-  "crates/server/src/routing/client/appservice.rs",
-  "crates/server/src/routing/client/third_party.rs",
-  "crates/core/src/appservice/query.rs",
-  "crates/server/src/room/alias.rs",
-]
-tests = [
-  "every_appservice_request_carries_the_bearer_header_and_legacy_query_token",
-  "room_alias_query_is_a_get_with_the_alias_in_the_path",
 ]
 
 [[patch]]
