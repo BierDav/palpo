@@ -1,3 +1,4 @@
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, de};
 
@@ -237,6 +238,8 @@ event_enum! {
         #[cfg(feature = "unstable-msc3401")]
         #[palpo_enum(alias = "m.call.member")]
         "org.matrix.msc3401.call.member" => super::call::member,
+        #[cfg(feature = "unstable-msc4143")]
+        "m.rtc.slot" => super::rtc::slot,
         #[cfg(feature = "unstable-msc4171")]
         #[palpo_enum(alias = "m.member_hints")]
         "io.element.functional_members" => super::member_hints,
@@ -286,7 +289,8 @@ macro_rules! timeline_event_accessors {
 
 /// Any room event.
 #[allow(clippy::large_enum_variant, clippy::exhaustive_enums)]
-#[derive(ToSchema, Clone, Debug, EventEnumFromEvent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, EventEnumFromEvent)]
 pub enum AnyTimelineEvent {
     /// Any message-like event.
     MessageLike(AnyMessageLikeEvent),
@@ -333,7 +337,8 @@ impl AnyTimelineEvent {
 /// Sync room events are room event without a `room_id`, as returned in `/sync`
 /// responses.
 #[allow(clippy::large_enum_variant, clippy::exhaustive_enums)]
-#[derive(ToSchema, Clone, Debug, EventEnumFromEvent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, EventEnumFromEvent)]
 pub enum AnySyncTimelineEvent {
     /// Any sync message-like event.
     MessageLike(AnySyncMessageLikeEvent),

@@ -65,13 +65,8 @@ tests = ["batch_tests"]
 
 [[patch]]
 id = "state-lookup-caches"
-summary = "Process caches for immutable state lookups: field ids, event ids by sequence number, room types and enabled encryption"
-paths = [
-  "crates/server/src/event.rs",
-  "crates/server/src/room.rs",
-  "crates/server/src/room/state/field.rs",
-  "crates/server/src/room/state_lookup_cache_tests.rs",
-]
+summary = "Statement-count regression test for upstream's immutable state lookup caches (palpo-im/palpo#806)"
+paths = ["crates/server/src/room.rs", "crates/server/src/room/state_lookup_cache_tests.rs"]
 tests = ["room::state_lookup_cache_tests::review_state_lookups_reuse_immutable_ids"]
 
 [[patch]]

@@ -4,6 +4,9 @@ use salvo::prelude::*;
 use salvo::test::{RequestBuilder, ResponseExt, TestClient};
 use serde_json::{Value, json};
 
+use crate::core::serde::base64::Standard;
+use crate::core::serde::{Base64, CanonicalJsonObject};
+use crate::core::signatures::{Ed25519KeyPair, sign_json};
 use crate::core::{OwnedDeviceId, OwnedRoomId, OwnedUserId, UnixMillis, UserId};
 use crate::{config, data};
 
@@ -90,21 +93,27 @@ async fn membership(service: &Service, room: &OwnedRoomId, token: &str, action: 
     .await;
 }
 
-/// Publish device keys, as a client does for a new device or a key rotation.
-async fn upload_keys(service: &Service, user: &UserId, device: &str, token: &str, key: &str) {
+/// Publish a fresh, self-signed device key, as a client does for a new device
+/// or a key rotation. `/keys/upload` verifies the ed25519 self-signature.
+async fn upload_keys(service: &Service, user: &UserId, device: &str, token: &str) {
+    let pair =
+        Ed25519KeyPair::from_der(&Ed25519KeyPair::generate().unwrap(), device.to_owned()).unwrap();
+    let public = Base64::<Standard, _>::new(pair.public_key()).encode();
+    let mut device_keys: CanonicalJsonObject = serde_json::from_value(json!({
+        "user_id": user,
+        "device_id": device,
+        "algorithms": ["m.olm.v1.curve25519-aes-sha2", "m.megolm.v1.aes-sha2"],
+        "keys": {
+            format!("curve25519:{device}"): public,
+            format!("ed25519:{device}"): public,
+        },
+    }))
+    .unwrap();
+    sign_json(user.as_str(), &pair, &mut device_keys).unwrap();
     ok(
         TestClient::post("http://localhost/_matrix/client/v3/keys/upload")
             .add_header("Authorization", format!("Bearer {token}"), true)
-            .json(&json!({"device_keys":{
-                "user_id": user,
-                "device_id": device,
-                "algorithms": ["m.olm.v1.curve25519-aes-sha2", "m.megolm.v1.aes-sha2"],
-                "keys": {
-                    format!("curve25519:{device}"): key,
-                    format!("ed25519:{device}"): key,
-                },
-                "signatures": {},
-            }})),
+            .json(&json!({ "device_keys": device_keys })),
         service,
     )
     .await;
@@ -225,14 +234,14 @@ async fn run() {
     data::user::device::create_device(&bob, &OwnedDeviceId::from("B2"), "bob-second", None, None)
         .await
         .unwrap();
-    upload_keys(&service, &bob, "B2", "bob-second", "bob-second-key").await;
+    upload_keys(&service, &bob, "B2", "bob-second").await;
     alice_sync
         .window(&[&bob], &[], "encrypted peer adds a device")
         .await;
 
     // Key uploads by a plaintext peer are reported; a stranger's are not.
-    upload_keys(&service, &carol, "D", &ct, "carol-key").await;
-    upload_keys(&service, &erin, "D", &et, "erin-key").await;
+    upload_keys(&service, &carol, "D", &ct).await;
+    upload_keys(&service, &erin, "D", &et).await;
     let keys_from = alice_sync.since.clone();
     alice_sync
         .window(&[&carol], &[], "plaintext peer uploads keys")
@@ -257,8 +266,8 @@ async fn run() {
 
     // A join and a key upload in the same window report the peer once.
     membership(&service, &encrypted_one, &et, "join").await;
-    upload_keys(&service, &erin, "D", &et, "erin-rotated").await;
-    upload_keys(&service, &carol, "D", &ct, "carol-rotated").await;
+    upload_keys(&service, &erin, "D", &et).await;
+    upload_keys(&service, &carol, "D", &ct).await;
     alice_sync
         .window(&[&carol, &erin], &[], "join with key upload")
         .await;
@@ -287,7 +296,7 @@ async fn run() {
     )
     .await
     .unwrap();
-    upload_keys(&service, &alice, "A2", "alice-second", "alice-second-key").await;
+    upload_keys(&service, &alice, "A2", "alice-second").await;
     alice_sync
         .window(&[&alice], &[], "requester adds a device")
         .await;

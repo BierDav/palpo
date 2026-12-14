@@ -1,6 +1,6 @@
 use diesel::prelude::*;
 use horme::RunQueryDsl;
-use salvo::oapi::extract::{JsonBody, PathParam};
+use salvo::extract::{JsonBody, PathParam};
 use salvo::prelude::*;
 
 use crate::core::OwnedDeviceId;
@@ -43,7 +43,8 @@ pub fn authed_router() -> Router {
 
 /// #GET /_matrix/client/r0/devices/{device_id}
 /// Get metadata on a single device of the sender user.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_device(
     _aa: AuthArgs,
     device_id: PathParam<OwnedDeviceId>,
@@ -59,7 +60,8 @@ async fn get_device(
 
 /// #GET /_matrix/client/r0/devices
 /// Get metadata on all devices of the sender user.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn list_devices(_aa: AuthArgs, depot: &mut Depot) -> JsonResult<DevicesResBody> {
     let authed = depot.authed_info()?;
 
@@ -77,7 +79,8 @@ async fn list_devices(_aa: AuthArgs, depot: &mut Depot) -> JsonResult<DevicesRes
 
 /// #PUT /_matrix/client/r0/devices/{device_id}
 /// Updates device metadata, or creates the requested device for an authorized Appservice.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn update_device(
     _aa: AuthArgs,
     device_id: PathParam<OwnedDeviceId>,
@@ -153,7 +156,8 @@ async fn update_device(
 /// - Deletes device metadata (device id, device display name, last seen ip, last seen ts)
 /// - Forgets to-device events
 /// - Triggers device list updates
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn delete_device(
     _aa: AuthArgs,
     device_id: PathParam<OwnedDeviceId>,
@@ -239,7 +243,8 @@ async fn delete_device(
 /// - Deletes device metadata (device id, device display name, last seen ip, last seen ts)
 /// - Forgets to-device events
 /// - Triggers device list updates
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn delete_devices(
     _aa: AuthArgs,
     body: JsonBody<DeleteDevicesReqBody>,
@@ -278,14 +283,13 @@ async fn delete_devices(
     if !authenticated {
         return Err(uiaa.into());
     }
-    for device_id in devices {
-        crate::user::remove_device(authed.user_id(), &device_id).await?;
-    }
+    crate::user::remove_required_devices(authed.user_id(), &devices).await?;
 
     empty_ok()
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn dehydrated(
     _aa: AuthArgs,
     depot: &mut Depot,
@@ -300,7 +304,8 @@ pub(super) async fn dehydrated(
     json_ok(GetDehydratedDeviceResBody::new(device_id, device_data))
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn delete_dehydrated(
     _aa: AuthArgs,
     depot: &mut Depot,
@@ -318,7 +323,8 @@ pub(super) async fn delete_dehydrated(
     json_ok(DeleteDehydratedDeviceResBody::new(device_id))
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn upsert_dehydrated(
     _aa: AuthArgs,
     body: JsonBody<UpsertDehydratedDeviceReqBody>,
@@ -605,9 +611,16 @@ mod device_update_ownership_tests {
     #[tokio::test]
     #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
     async fn database_device_metadata_updates_are_scoped_to_the_owner() {
+        use crate::data::schema::outgoing_requests;
         crate::test_database::init();
-        let alice = UserId::parse("@q08alice:ownership.example").unwrap();
-        let bob = UserId::parse("@q08bob:ownership.example").unwrap();
+        crate::config::CONFIG.get_or_init(|| {
+            serde_json::from_value(serde_json::json!({
+                "server_name":"ownership.example", "db":{"url":"unused-test-config"}
+            }))
+            .unwrap()
+        });
+        let alice = UserId::parse(format!("@q08alice:{}", crate::config::server_name())).unwrap();
+        let bob = UserId::parse(format!("@q08bob:{}", crate::config::server_name())).unwrap();
         for owner in [&alice, &bob] {
             data::user::create_user(&data::user::NewDbUser {
                 id: owner.clone(),
@@ -660,5 +673,78 @@ mod device_update_ownership_tests {
             .await
             .unwrap();
         assert_eq!(alice_device.display_name.as_deref(), Some("alice-new"));
+
+        // A failure on the second required device must roll back the first
+        // device, its session and its device-list change marker together.
+        let initial = data::user::key::device_list_stream_id(&alice)
+            .await
+            .unwrap();
+        let targets = [shared.clone(), "ZZ_MISSING".into()];
+        let error = crate::user::remove_required_devices(&alice, &targets)
+            .await
+            .unwrap_err();
+        assert!(error.is_not_found());
+        assert!(
+            data::user::authenticate_token("q08-q08alice-SHARED", std::time::Duration::ZERO)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            data::user::key::device_list_stream_id(&alice)
+                .await
+                .unwrap(),
+            initial
+        );
+        // No sending guard is needed to commit a deletion. Each target must
+        // have exactly one durable EDU and no extra Flush row.
+        let remote = crate::core::ServerName::parse("q08-remote.example").unwrap();
+        let room = crate::core::room_id!("!q08:ownership.example");
+        diesel::insert_into(room_users::table)
+            .values(data::room::NewDbRoomUser {
+                event_id: crate::core::event_id!("$q08-join").to_owned(),
+                event_sn: data::next_sn().await.unwrap(),
+                room_id: room.to_owned(),
+                room_server_id: None,
+                user_id: alice.clone(),
+                user_server_id: alice.server_name().to_owned(),
+                sender_id: alice.clone(),
+                membership: "join".into(),
+                forgotten: false,
+                display_name: None,
+                avatar_url: None,
+                state_data: None,
+                created_at: UnixMillis::now(),
+            })
+            .execute(&mut data::db())
+            .await
+            .unwrap();
+        data::room::add_joined_server(room, &remote).await.unwrap();
+        let targets = [shared.clone(), shared.clone()];
+        crate::user::remove_required_devices(&alice, &targets)
+            .await
+            .unwrap();
+        assert!(
+            !data::user::device::is_device_exists(&alice, &shared)
+                .await
+                .unwrap()
+        );
+        assert!(data::user::device::get_device(&bob, &shared).await.is_ok());
+        assert!(
+            data::user::key::device_list_stream_id(&alice)
+                .await
+                .unwrap()
+                > initial
+        );
+        let queued = outgoing_requests::table
+            .filter(outgoing_requests::server_id.eq(&remote))
+            .select(outgoing_requests::edu_json)
+            .load::<Option<Vec<u8>>>(&mut data::db())
+            .await
+            .unwrap();
+        assert_eq!(queued.len(), 1);
+        let edu: serde_json::Value = serde_json::from_slice(queued[0].as_ref().unwrap()).unwrap();
+        assert_eq!(edu["content"]["device_id"], shared.as_str());
+        assert_eq!(edu["content"]["deleted"], true);
     }
 }

@@ -140,7 +140,8 @@ async fn messages_state_until_sn(user_id: &UserId, room_id: &RoomId) -> AppResul
 
 /// #GET /_matrix/client/r0/rooms/{room_id}/messages
 /// Allows paginating through room history.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn get_messages(
     _aa: AuthArgs,
     args: MessagesReqArgs,
@@ -375,7 +376,8 @@ pub(super) async fn get_messages(
 /// - Is a NOOP if the txn id was already used before and returns the same event id again
 /// - The only requirement for the content is that it has to be valid json
 /// - Tries to send the event into the room, auth rules will determine if it is allowed
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn send_message(
     _aa: AuthArgs,
     args: CreateMessageWithTxnReqArgs,
@@ -396,33 +398,11 @@ pub(super) async fn send_message(
     let content = parse_event_content(payload)?;
 
     let state_lock = room::lock_state(&args.room_id).await;
-    // Check if this is a new transaction id
     let endpoint = format!("room/send/{}", args.event_type);
-    if let Some(event_id) = crate::data::room::transaction_id::get_scoped_event_id(
-        &args.txn_id,
-        authed.user_id(),
-        authed.device_id(),
-        Some(&args.room_id),
-        &endpoint,
-    )
-    .await?
-    {
-        return json_ok(SendMessageResBody::new(event_id));
-    }
-
-    let mut unsigned = BTreeMap::new();
-    unsigned.insert(
-        "transaction_id".to_owned(),
-        to_raw_value(&args.txn_id).expect("TxnId is valid json"),
-    );
-
-    let event_id = timeline::build_and_append_pdu(
+    let event_id = timeline::build_and_append_pdu_with_transaction(
         PduBuilder {
             event_type: args.event_type.to_string().into(),
             content: to_raw_value(&content)?,
-            unsigned,
-            transaction_device: authed.device_id().map(ToOwned::to_owned),
-            transaction_endpoint: Some(endpoint.clone()),
             timestamp: appservice_timestamp(authed.appservice().is_some(), args.timestamp),
             sticky_duration_ms: args.sticky_duration_ms,
             ..Default::default()
@@ -431,22 +411,12 @@ pub(super) async fn send_message(
         &args.room_id,
         &crate::room::get_version(&args.room_id).await?,
         &state_lock,
+        Some((&endpoint, &args.txn_id, authed.device_id())),
     )
     .await?
-    .pdu
-    .event_id;
+    .into_event_id();
 
-    crate::data::room::transaction_id::add_scoped_txn_id(
-        &args.txn_id,
-        authed.user_id(),
-        authed.device_id(),
-        Some(&args.room_id),
-        Some(&event_id),
-        &endpoint,
-    )
-    .await?;
-
-    json_ok(SendMessageResBody::new((*event_id).to_owned()))
+    json_ok(SendMessageResBody::new(event_id))
 }
 
 /// #POST /_matrix/client/r0/rooms/{room_id}/send/{event_type}
@@ -455,7 +425,8 @@ pub(super) async fn send_message(
 /// - Is a NOOP if the txn id was already used before and returns the same event id again
 /// - The only requirement for the content is that it has to be valid json
 /// - Tries to send the event into the room, auth rules will determine if it is allowed
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn post_message(
     _aa: AuthArgs,
     args: CreateMessageReqArgs,

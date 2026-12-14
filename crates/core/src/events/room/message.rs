@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 
 use as_variant::as_variant;
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,8 @@ mod gallery;
 mod image;
 mod key_verification_request;
 mod location;
+#[cfg(all(feature = "markdown", feature = "html"))]
+mod markdown_emoticons;
 mod notice;
 mod relation;
 pub(crate) mod relation_serde;
@@ -64,7 +67,8 @@ pub use self::without_relation::RoomMessageEventContentWithoutRelation;
 /// This event is used when sending messages in a room.
 ///
 /// Messages are not limited to be text.
-#[derive(ToSchema, Clone, Debug, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, EventContent)]
 #[palpo_event(type = "m.room.message", kind = MessageLike)]
 pub struct RoomMessageEventContent {
     /// A key which identifies the type of message being sent.
@@ -343,7 +347,8 @@ impl RoomMessageEventContent {
 }
 
 /// Whether or not to forward a [`Relation::Thread`] when sending a reply.
-#[derive(ToSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(clippy::exhaustive_enums)]
 pub enum ForwardThread {
     /// The thread relation in the original message is forwarded if it exists.
@@ -363,7 +368,8 @@ pub enum ForwardThread {
 }
 
 /// Whether or not to add intentional [`Mentions`] when sending a reply.
-#[derive(ToSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(clippy::exhaustive_enums)]
 pub enum AddMentions {
     /// Add automatic intentional mentions to the reply.
@@ -381,7 +387,8 @@ pub enum AddMentions {
 }
 
 /// Whether or not the message is a reply inside a thread.
-#[derive(ToSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(clippy::exhaustive_enums)]
 pub enum ReplyWithinThread {
     /// This is a reply.
@@ -401,7 +408,8 @@ pub enum ReplyWithinThread {
 }
 
 /// The content that is specific to each message type variant.
-#[derive(ToSchema, Clone, Debug, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 pub enum MessageType {
     /// An audio message.
@@ -862,7 +870,8 @@ impl<'a> From<&'a OriginalSyncRoomMessageEvent> for ReplyMetadata<'a> {
 
 /// The format for the formatted representation of a message body.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[non_exhaustive]
 pub enum MessageFormat {
     /// HTML.
@@ -870,13 +879,14 @@ pub enum MessageFormat {
     Html,
 
     #[doc(hidden)]
-    #[salvo(schema(skip))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
     _Custom(PrivOwnedStr),
 }
 
 /// Common message event content fields for message types that have separate
 /// plain-text and formatted representations.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 #[allow(clippy::exhaustive_structs)]
 pub struct FormattedBody {
     /// The format used in the `formatted_body`.
@@ -930,7 +940,8 @@ impl FormattedBody {
 
 /// The payload for a custom message event.
 #[doc(hidden)]
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct CustomEventContent {
     /// A custom msgtype.
     msgtype: String,
@@ -944,12 +955,31 @@ pub struct CustomEventContent {
 }
 
 #[cfg(feature = "markdown")]
+const MARKDOWN_OPTIONS: pulldown_cmark::Options =
+    pulldown_cmark::Options::ENABLE_TABLES.union(pulldown_cmark::Options::ENABLE_STRIKETHROUGH);
+
+/// Creates the plain and formatted bodies of a Markdown message.
+///
+/// With the `html` feature, custom emoticons in raw HTML are replaced with their shortcodes in
+/// the plain body. Returns `None` if the input contains no Markdown formatting.
+#[cfg(feature = "markdown")]
+pub fn bodies_from_markdown(markdown: impl AsRef<str>) -> Option<(String, FormattedBody)> {
+    let markdown = markdown.as_ref();
+    let formatted = FormattedBody::markdown(markdown)?;
+
+    #[cfg(feature = "html")]
+    if let Some(body) = markdown_emoticons::replace_with_shortcodes(markdown) {
+        return Some((body, formatted));
+    }
+
+    Some((markdown.to_owned(), formatted))
+}
+
+#[cfg(feature = "markdown")]
 pub(crate) fn parse_markdown(text: &str) -> Option<String> {
-    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
-    const OPTIONS: Options = Options::ENABLE_TABLES.union(Options::ENABLE_STRIKETHROUGH);
-
-    let parser_events: Vec<_> = Parser::new_ext(text, OPTIONS)
+    let parser_events: Vec<_> = Parser::new_ext(text, MARKDOWN_OPTIONS)
         .map(|event| match event {
             Event::SoftBreak => Event::HardBreak,
             _ => event,
