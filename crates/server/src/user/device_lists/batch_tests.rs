@@ -331,8 +331,10 @@ async fn run() {
             "joins again",
         )
         .await;
+    // Upstream's batching (#748) issues three statements for a repeated or
+    // key-only window, still independent of the room count.
     assert!(
-        membership_warm <= 2,
+        membership_warm <= 3,
         "a repeated membership window issued {membership_warm} statements (cold {membership_cold}) for {rooms} rooms"
     );
     let keys = alice_sync
@@ -344,7 +346,7 @@ async fn run() {
         )
         .await;
     assert!(
-        keys <= 2,
+        keys <= 3,
         "a key-only window issued {keys} statements for {rooms} rooms"
     );
     let idle = alice_sync

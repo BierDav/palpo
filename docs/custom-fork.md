@@ -189,3 +189,17 @@ rendering, and the response no longer waits for the thumbnail to be cached.
 The `database_` regressions cover a publication landing after the deletion's
 storage pass, a failed deletion, waiting past the statement timeout, cache hits
 during a held fence, and a stalled upload write holding no lock.
+
+On 2026-12-14 the fork dropped two patches that upstream now covers. The
+`appservice-authorization` patch is replaced by upstream
+[#747](https://github.com/palpo-im/palpo/pull/747), which sends the
+`Authorization: Bearer` header with the legacy query token on every appservice
+request and queries room aliases with `GET` and a percent-encoded path. The
+`device-lists-batching` implementation is replaced by upstream
+[#748](https://github.com/palpo-im/palpo/pull/748), which batches the
+publication-frame lookups and caches decoded frames. The fork's version saved
+one statement per window (two instead of three), which does not justify the
+conflicts. Its regression test stays and now checks upstream's code, allowing
+three statements for a repeated or key-only window. The two paragraphs above
+about device-list tracking and appservice authorization describe the removed
+fork code.
