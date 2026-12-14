@@ -263,6 +263,7 @@ jobs:
             user::device_lists::batch_tests::review_device_lists_batch_rooms_and_pin_changed_and_left
             directory::tests::review_public_rooms_filters_networks_and_bidirectional_pages
             room::timeline::batch_tests::review_timeline_batch_preserves_events_and_bounds_storage_queries
+            room::state_lookup_cache_tests::review_state_lookups_reuse_immutable_ids
             directory::batch_tests::review_public_directory_batching_preserves_pages_and_measures_queries
             sending::pdu_batch_tests::review_federation_pdu_batch_preserves_semantics_and_measures_queries
             sending::guard::selection_tests::review_outbound_windows_are_bounded_and_acknowledged_atomically
