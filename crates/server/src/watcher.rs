@@ -109,9 +109,9 @@ fn subscribe_wakeup() -> tokio::sync::watch::Receiver<WakeupState> {
 
 fn listener_database_url() -> Option<String> {
     if let Some(conf) = crate::config::CONFIG.get() {
-        let db_conf = conf.db.clone().into_data_db_config();
+        let db_conf = &conf.db;
         if !db_conf.url.is_empty()
-            && let Ok(url) = crate::data::connection_url(&db_conf, &db_conf.url)
+            && let Ok(url) = crate::data::connection_url(db_conf, &db_conf.url)
         {
             return Some(url);
         }
@@ -122,11 +122,9 @@ fn listener_database_url() -> Option<String> {
         let db_conf = crate::data::DbConfig {
             url: url.clone(),
             pool_size: 2,
-            coordination_pool_size: None,
-            tcp_timeout: 10_000,
             connection_timeout: 5_000,
             statement_timeout: 5_000,
-            enforce_tls: false,
+            ..Default::default()
         };
         if let Ok(parsed) = crate::data::connection_url(&db_conf, &url) {
             return Some(parsed);
@@ -1186,6 +1184,7 @@ mod shutdown_and_index_review_tests {
         .await;
         let msg_event_id = msg_res["event_id"].as_str().unwrap().to_owned();
 
+        crate::event::EVENT_ID_BY_SN_CACHE.clear();
         let spy = crate::test_database::sql_spy::SqlSpy::install().await;
         let inc_sync = authed_json(
             TestClient::get("http://localhost/_matrix/client/v3/sync")
@@ -1408,7 +1407,9 @@ mod shutdown_and_index_review_tests {
         let peek_poll_sync = authed_json(
             TestClient::get("http://localhost/_matrix/client/v3/sync")
                 .query("since", &peek_since)
-                .query("timeout", "150")
+                // Allow the background send to commit on a busy runner, as
+                // for the key updates above. The event must wake this poll.
+                .query("timeout", "5000")
                 .add_header("Authorization", "Bearer alice", true),
             &service,
         )

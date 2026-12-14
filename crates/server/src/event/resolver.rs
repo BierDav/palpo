@@ -1,12 +1,11 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use diesel::prelude::*;
-use futures_util::FutureExt;
-use futures_util::future::BoxFuture;
 use horme::RunQueryDsl;
 use indexmap::IndexMap;
 
+use crate::core::events::{StateEventType, TimelineEventType};
 use crate::core::identifiers::*;
 use crate::core::room_version_rules::{RoomVersionRules, StateResolutionV2Rules};
 use crate::core::state::{Event, StateError, StateMap, resolve};
@@ -24,36 +23,64 @@ pub async fn resolve_state(
     incoming_state: IndexMap<i64, OwnedEventId>,
 ) -> AppResult<(Arc<CompressedState>, Vec<SeqnumQueueGuard>)> {
     debug!("loading current room state ids");
-    let current_state_ids =
-        if let Ok(current_frame_id) = crate::room::get_frame_id(room_id, None).await {
-            state::get_full_state_ids(current_frame_id).await?
-        } else {
-            IndexMap::new()
-        };
+    let current = match crate::data::room::get_room_frame_id(room_id, None).await? {
+        Some(frame) => state::get_full_state_ids(frame).await?,
+        None => IndexMap::new(),
+    };
+    resolve_with_current(room_id, room_version_id, current, incoming_state).await
+}
 
+/// Resolve against the same frame the caller inspected under the append lock.
+pub(crate) async fn resolve_with_current(
+    room_id: &RoomId,
+    room_version_id: &RoomVersionId,
+    current_state_ids: IndexMap<i64, OwnedEventId>,
+    incoming_state: IndexMap<i64, OwnedEventId>,
+) -> AppResult<(Arc<CompressedState>, Vec<SeqnumQueueGuard>)> {
     debug!("loading fork states");
     let fork_states = [current_state_ids, incoming_state];
 
-    let mut auth_chain_sets = Vec::new();
+    let mut auth_chain_sets = Vec::with_capacity(2);
     for state in &fork_states {
-        auth_chain_sets.push(
+        let chain =
             crate::room::auth_chain::get_auth_chain_ids(room_id, state.values().map(|e| &**e))
-                .await?,
-        );
+                .await?;
+        auth_chain_sets.push(chain.into_iter().collect::<HashSet<_>>());
+    }
+
+    // State resolution visits the auth difference repeatedly during power ordering,
+    // mainline sorting and iterative auth. Batch the difference and its state
+    // anchors once per resolution. Bound memory and fall back to individual reads
+    // for missing events, large rooms and failed speculative loads.
+    let mut prefetched = HashMap::new();
+    let mut difference = auth_chain_sets[0]
+        .symmetric_difference(&auth_chain_sets[1])
+        .peekable();
+    if difference.peek().is_some() {
+        let ids: Vec<_> = difference
+            .chain(fork_states.iter().flat_map(|state| state.values()))
+            .take(512)
+            .cloned()
+            .collect();
+        if let Ok(pdus) = timeline::get_pdus(&ids).await {
+            for pdu in pdus {
+                if &*pdu.room_id == room_id {
+                    prefetched.insert(pdu.event_id.clone(), Arc::new(pdu));
+                }
+            }
+        }
     }
 
     let mut resolved_fork_states: Vec<StateMap<_>> = Vec::with_capacity(fork_states.len());
     for map in fork_states {
         let mut state_map = StateMap::new();
         for (k, event_id) in map {
-            if let Ok(DbRoomStateField {
+            let DbRoomStateField {
                 event_ty,
                 state_key,
                 ..
-            }) = state::get_field(k).await
-            {
-                state_map.insert((event_ty.to_string().into(), state_key), event_id);
-            }
+            } = state::get_field(k).await?;
+            state_map.insert((event_ty, state_key), event_id);
         }
         resolved_fork_states.push(state_map);
     }
@@ -68,13 +95,14 @@ pub async fn resolve_state(
             .v2_rules()
             .unwrap_or(StateResolutionV2Rules::V2_0),
         &fork_states,
-        auth_chain_sets
-            .iter()
-            .map(|set| set.iter().map(|id| id.to_owned()).collect::<HashSet<_>>())
-            .collect::<Vec<_>>(),
+        auth_chain_sets,
         &async |id| {
+            if let Some(pdu) = prefetched.get(&id) {
+                return Ok(Arc::clone(pdu));
+            }
             timeline::get_pdu(&id)
                 .await
+                .map(Arc::new)
                 .map_err(|_| StateError::other("missing pdu 4"))
         },
         |map| {
@@ -158,60 +186,47 @@ pub async fn resolve_state(
 //     Ok(state)
 // }
 
+struct ResolveFrame {
+    pdu: PduEvent,
+    next_prev_idx: usize,
+    extremity_states: Vec<IndexMap<i64, OwnedEventId>>,
+    is_root: bool,
+}
+
 pub(crate) async fn resolve_state_at_incoming(
     incoming_pdu: &PduEvent,
     version_rules: &RoomVersionRules,
 ) -> AppResult<Option<IndexMap<i64, OwnedEventId>>> {
+    debug!("calculating state at event using state resolve");
     let mut resolving = HashSet::new();
-    // Legacy events can require walking their predecessor DAG. Bound total work,
-    // not only recursion depth, so a wide malicious DAG cannot expand unchecked.
-    let mut remaining_events = 256;
-    resolve_state_at_incoming_inner(
-        incoming_pdu,
-        version_rules,
-        &mut resolving,
-        &mut remaining_events,
-    )
-    .await
-}
+    let mut fields = state::StateFieldIds::default();
+    // Legacy events and deep outlier chains can require walking their predecessor
+    // DAG. Bound total work, not only recursion depth, so a wide malicious DAG
+    // cannot expand unchecked, and walk iteratively so deep chains never overflow
+    // the tokio worker thread stack.
+    let mut remaining_events: usize = 256;
+    let mut resolved_after: HashMap<OwnedEventId, IndexMap<i64, OwnedEventId>> = HashMap::new();
 
-fn resolve_state_at_incoming_inner<'a>(
-    incoming_pdu: &'a PduEvent,
-    version_rules: &'a RoomVersionRules,
-    resolving: &'a mut HashSet<OwnedEventId>,
-    remaining_events: &'a mut usize,
-) -> BoxFuture<'a, AppResult<Option<IndexMap<i64, OwnedEventId>>>> {
-    async move {
-        if *remaining_events == 0 || !resolving.insert(incoming_pdu.event_id.clone()) {
-            return Ok(None);
-        }
-        *remaining_events -= 1;
+    resolving.insert(incoming_pdu.event_id.clone());
+    remaining_events -= 1;
+    let mut stack = vec![ResolveFrame {
+        pdu: incoming_pdu.clone(),
+        next_prev_idx: 0,
+        extremity_states: Vec::with_capacity(incoming_pdu.prev_events.len()),
+        is_root: true,
+    }];
 
-        let result = resolve_state_at_incoming_impl(
-            incoming_pdu,
-            version_rules,
-            resolving,
-            remaining_events,
-        )
-        .await;
-        resolving.remove(&incoming_pdu.event_id);
-        result
-    }
-    .boxed()
-}
+    while let Some(frame) = stack.last_mut() {
+        if frame.next_prev_idx < frame.pdu.prev_events.len() {
+            let prev_event_id = frame.pdu.prev_events[frame.next_prev_idx].clone();
+            frame.next_prev_idx += 1;
 
-fn resolve_state_at_incoming_impl<'a>(
-    incoming_pdu: &'a PduEvent,
-    version_rules: &'a RoomVersionRules,
-    resolving: &'a mut HashSet<OwnedEventId>,
-    remaining_events: &'a mut usize,
-) -> BoxFuture<'a, AppResult<Option<IndexMap<i64, OwnedEventId>>>> {
-    async move {
-        debug!("calculating state at event using state resolve");
-        let mut extremity_states = Vec::with_capacity(incoming_pdu.prev_events.len());
+            if let Some(after) = resolved_after.get(&prev_event_id) {
+                frame.extremity_states.push(after.clone());
+                continue;
+            }
 
-        for prev_event_id in &incoming_pdu.prev_events {
-            let Ok(prev_event) = timeline::get_pdu(prev_event_id).await else {
+            let Ok(prev_event) = timeline::get_pdu(&prev_event_id).await else {
                 // Truly unknown prev event — don't fall back to current state. The
                 // caller (e.g. process_incoming) needs to keep the event soft-failed
                 // so the missing-events fetch path runs. Returning None here
@@ -219,14 +234,14 @@ fn resolve_state_at_incoming_impl<'a>(
                 return Ok(None);
             };
 
-            let stored_state = match state::get_pdu_before_frame_id(prev_event_id).await {
+            let stored_state = match state::get_pdu_before_frame_id(&prev_event_id).await {
                 Ok(frame_id) => Some(state::get_full_state_ids(frame_id).await?),
                 Err(e)
                     if e.is_not_found()
                         && prev_event.state_key.is_none()
                         && !prev_event.rejected() =>
                 {
-                    let frame_id = match state::get_pdu_frame_id(prev_event_id).await {
+                    let frame_id = match state::get_pdu_frame_id(&prev_event_id).await {
                         Ok(frame_id) => frame_id,
                         Err(e) if e.is_not_found() => return Ok(None),
                         Err(e) => return Err(e),
@@ -237,139 +252,195 @@ fn resolve_state_at_incoming_impl<'a>(
                 Err(e) => return Err(e),
             };
 
-            // An invite received before this server joined can have an empty
-            // state-before frame. Only a root event can legitimately start
-            // with empty state. Retry its historical predecessors after backfill.
-            let mut leaf_state = if let Some(stored) =
-                stored_state.filter(|state| !state.is_empty() || prev_event.prev_events.is_empty())
-            {
-                stored
-            } else {
-                let Some(recovered) = resolve_state_at_incoming_inner(
-                    &prev_event,
-                    version_rules,
-                    resolving,
-                    remaining_events,
-                )
-                .await?
-                else {
-                    return Ok(None);
-                };
-                recovered
+            // A second pre-join invitation can have a nonempty before-frame
+            // containing just the first invite. Only the root can precede create.
+            let stored_state = match stored_state {
+                Some(stored) if prev_event.prev_events.is_empty() => Some(stored),
+                Some(stored) if stored.is_empty() => None,
+                Some(stored) if prev_event.event_ty == TimelineEventType::RoomMember => {
+                    match state::get_field_id(&StateEventType::RoomCreate, "").await {
+                        Ok(create) => stored.contains_key(&create).then_some(stored),
+                        Err(error) if error.is_not_found() => None,
+                        Err(error) => return Err(error),
+                    }
+                }
+                other => other,
             };
 
-            // A rejected event leaves its predecessor state unchanged. Retain that
-            // state as a fork input, but never apply the rejected state update.
-            if !prev_event.rejected()
-                && let Some(state_key) = &prev_event.state_key
-            {
-                let state_key_id =
-                    state::ensure_field_id(&prev_event.event_ty.to_string().into(), state_key)
-                        .await?;
-                leaf_state.insert(state_key_id, prev_event.event_id.clone());
-            }
-            // Do not key this collection by frame id. Forked state predecessors can
-            // legitimately share a before-frame and each must remain a separate leaf.
-            extremity_states.push(leaf_state);
-        }
-
-        let mut fork_states = Vec::with_capacity(extremity_states.len());
-        let mut auth_chain_sets = Vec::with_capacity(extremity_states.len());
-
-        for leaf_state in extremity_states {
-            let mut state = StateMap::with_capacity(leaf_state.len());
-            let mut starting_events = Vec::with_capacity(leaf_state.len());
-
-            for (k, id) in leaf_state {
-                if let Ok(DbRoomStateField {
-                    event_ty,
-                    state_key,
-                    ..
-                }) = state::get_field(k).await
+            if let Some(mut leaf_state) = stored_state {
+                // A rejected event leaves its predecessor state unchanged. Retain that
+                // state as a fork input, but never apply the rejected state update.
+                if !prev_event.rejected()
+                    && let Some(state_key) = &prev_event.state_key
                 {
-                    // FIXME: Undo .to_string().into() when StateMap is updated to use
-                    // StateEventType
-                    state.insert((event_ty.to_string().into(), state_key), id.clone());
-                } else {
-                    warn!("failed to get_state_key_id");
+                    let state_key_id = fields
+                        .ensure(prev_event.event_ty.to_string().into(), state_key)
+                        .await?;
+                    leaf_state.insert(state_key_id, prev_event.event_id.clone());
                 }
-                starting_events.push(id);
+                resolved_after.insert(prev_event_id, leaf_state.clone());
+                // Do not key this collection by frame id. Forked state predecessors can
+                // legitimately share a before-frame and each must remain a separate leaf.
+                frame.extremity_states.push(leaf_state);
+                continue;
             }
 
-            // Compare the complete auth ancestry of each fork. Splitting it by
-            // state event would put shared historical grants into the auth difference.
-            auth_chain_sets.push(
-                crate::room::auth_chain::get_auth_chain_ids(
-                    &incoming_pdu.room_id,
-                    starting_events.iter().map(|event| &**event),
-                )
-                .await?,
-            );
-
-            fork_states.push(state);
+            if remaining_events == 0 || !resolving.insert(prev_event.event_id.clone()) {
+                return Ok(None);
+            }
+            remaining_events -= 1;
+            let prev_pdu = prev_event.into_inner();
+            let cap = prev_pdu.prev_events.len();
+            stack.push(ResolveFrame {
+                pdu: prev_pdu,
+                next_prev_idx: 0,
+                extremity_states: Vec::with_capacity(cap),
+                is_root: false,
+            });
+            continue;
         }
 
-        let state_lock = room::lock_state(&incoming_pdu.room_id).await;
-        let result = resolve(
-            &version_rules.authorization,
-            version_rules
-                .state_resolution
-                .v2_rules()
-                .unwrap_or(StateResolutionV2Rules::V2_0),
-            &fork_states,
-            auth_chain_sets
-                .iter()
-                .map(|set| set.iter().map(|id| id.to_owned()).collect::<HashSet<_>>())
-                .collect::<Vec<_>>(),
-            &async |event_id| {
-                timeline::get_pdu(&event_id)
-                    .await
-                    .map(|s| s.pdu)
-                    .map_err(|_| StateError::other("missing pdu 5"))
-            },
-            |map| {
-                // Snapshot the event ids synchronously so the returned future owns its
-                // data (no borrow of `map` across the await, no blocking the runtime).
-                let event_ids: Vec<OwnedEventId> = map.values().flatten().cloned().collect();
-                async move {
-                    let mut subgraph = HashSet::new();
-                    for event_id in &event_ids {
-                        if let Ok(pdu) = timeline::get_pdu(event_id).await {
-                            subgraph.extend(pdu.auth_events.iter().cloned());
-                            subgraph.extend(pdu.prev_events.iter().cloned());
-                        }
-                    }
-                    Some(subgraph)
-                }
-            },
-        )
-        .await;
-        drop(state_lock);
+        let frame = stack.pop().expect("stack is non-empty");
+        resolving.remove(&frame.pdu.event_id);
 
-        match result {
-            Ok(new_state) => {
-                let mut resolved = IndexMap::new();
-                for ((event_type, state_key), event_id) in new_state {
-                    let state_key_id =
-                        state::ensure_field_id(&event_type.to_string().into(), &state_key).await?;
-                    resolved.insert(state_key_id, event_id);
-                }
-                Ok(Some(resolved))
-            }
-            Err(e) => {
-                warn!("state resolution on prev events failed: {}", e);
-                Ok(None)
-            }
+        let mut state_before = if frame.extremity_states.is_empty() {
+            IndexMap::new()
+        } else if frame.extremity_states.len() == 1 {
+            frame
+                .extremity_states
+                .into_iter()
+                .next()
+                .expect("checked len == 1")
+        } else {
+            let Some(resolved) =
+                resolve_fork_extremities(&frame.pdu.room_id, version_rules, frame.extremity_states)
+                    .await?
+            else {
+                return Ok(None);
+            };
+            resolved
+        };
+
+        if frame.is_root {
+            return Ok(Some(state_before));
+        }
+
+        if !frame.pdu.rejected()
+            && let Some(state_key) = &frame.pdu.state_key
+        {
+            let state_key_id = fields
+                .ensure(frame.pdu.event_ty.to_string().into(), state_key)
+                .await?;
+            state_before.insert(state_key_id, frame.pdu.event_id.clone());
+        }
+        resolved_after.insert(frame.pdu.event_id, state_before.clone());
+        if let Some(parent) = stack.last_mut() {
+            parent.extremity_states.push(state_before);
         }
     }
-    .boxed()
+
+    Ok(None)
+}
+
+async fn resolve_fork_extremities(
+    room_id: &RoomId,
+    version_rules: &RoomVersionRules,
+    extremity_states: Vec<IndexMap<i64, OwnedEventId>>,
+) -> AppResult<Option<IndexMap<i64, OwnedEventId>>> {
+    let mut fork_states = Vec::with_capacity(extremity_states.len());
+    let mut auth_chain_sets = Vec::with_capacity(extremity_states.len());
+
+    for leaf_state in extremity_states {
+        let mut state = StateMap::with_capacity(leaf_state.len());
+        let mut starting_events = Vec::with_capacity(leaf_state.len());
+
+        for (k, id) in leaf_state {
+            if let Ok(DbRoomStateField {
+                event_ty,
+                state_key,
+                ..
+            }) = state::get_field(k).await
+            {
+                // FIXME: Undo .to_string().into() when StateMap is updated to use
+                // StateEventType
+                state.insert((event_ty.to_string().into(), state_key), id.clone());
+            } else {
+                warn!("failed to get_state_key_id");
+            }
+            starting_events.push(id);
+        }
+
+        // Compare the complete auth ancestry of each fork. Splitting it by
+        // state event would put shared historical grants into the auth difference.
+        auth_chain_sets.push(
+            crate::room::auth_chain::get_auth_chain_ids(
+                room_id,
+                starting_events.iter().map(|event| &**event),
+            )
+            .await?,
+        );
+
+        fork_states.push(state);
+    }
+
+    let state_lock = room::lock_state(room_id).await;
+    let result = resolve(
+        &version_rules.authorization,
+        version_rules
+            .state_resolution
+            .v2_rules()
+            .unwrap_or(StateResolutionV2Rules::V2_0),
+        &fork_states,
+        auth_chain_sets
+            .iter()
+            .map(|set| set.iter().map(|id| id.to_owned()).collect::<HashSet<_>>())
+            .collect::<Vec<_>>(),
+        &async |event_id| {
+            timeline::get_pdu(&event_id)
+                .await
+                .map(|s| s.pdu)
+                .map_err(|_| StateError::other("missing pdu 5"))
+        },
+        |map| {
+            // Snapshot the event ids synchronously so the returned future owns its
+            // data (no borrow of `map` across the await, no blocking the runtime).
+            let event_ids: Vec<OwnedEventId> = map.values().flatten().cloned().collect();
+            async move {
+                let mut subgraph = HashSet::new();
+                for event_id in &event_ids {
+                    if let Ok(pdu) = timeline::get_pdu(event_id).await {
+                        subgraph.extend(pdu.auth_events.iter().cloned());
+                        subgraph.extend(pdu.prev_events.iter().cloned());
+                    }
+                }
+                Some(subgraph)
+            }
+        },
+    )
+    .await;
+    drop(state_lock);
+
+    match result {
+        Ok(new_state) => {
+            let mut resolved = IndexMap::new();
+            for ((event_type, state_key), event_id) in new_state {
+                let state_key_id =
+                    state::ensure_field_id(&event_type.to_string().into(), &state_key).await?;
+                resolved.insert(state_key_id, event_id);
+            }
+            Ok(Some(resolved))
+        }
+        Err(e) => {
+            warn!("state resolution on prev events failed: {}", e);
+            Ok(None)
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::UnixMillis;
-    use crate::core::events::StateEventType;
     use crate::event::{OutlierPdu, SnPduEvent};
 
     fn event(id: &str, ty: &str, state_key: Option<&str>, content: serde_json::Value) -> PduEvent {
@@ -472,6 +543,79 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(recovered.get(&member_field), Some(&invite.event_id));
+
+        // A second invite's provisional before-frame contains the first invite
+        // but no create. Reconstruct it from the DAG before authorizing its child.
+        let mut second = pdu(
+            "$second-invite",
+            "m.room.member",
+            Some("@carol:example.org"),
+            serde_json::json!({"membership":"invite"}),
+        );
+        second.prev_events = vec![invite.event_id.clone()];
+        let second = store(second).await;
+        snapshot(&second, &[&invite]).await;
+        message.prev_events = vec![second.event_id.clone()];
+        let recovered = resolve_state_at_incoming(&message, &rules)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.get(&create_field), Some(&create.event_id));
+        assert_eq!(recovered.get(&member_field), Some(&invite.event_id));
+
+        // Pre-join membership records are not a competing state fork.
+        let room_id = &create.room_id;
+        let examine = async |frame: i64| {
+            diesel::update(rooms::table.find(room_id))
+                .set(rooms::state_frame_id.eq(frame))
+                .execute(&mut crate::data::db())
+                .await
+                .unwrap();
+            crate::membership::competing_join_state(room_id, create_field).await
+        };
+        let stub = snapshot(&invite, &[&invite]).await;
+        assert!(examine(stub).await.unwrap().is_none());
+        for (id, target, membership, provisional) in [
+            ("$prejoin-knock", "@alice:example.org", "knock", true),
+            ("$prejoin-declined", "@alice:example.org", "leave", true),
+            ("$prejoin-withdrawn", "@bob:example.org", "leave", true),
+            ("$prejoin-ban", "@bob:example.org", "ban", true),
+            ("$broken-join", "@alice:example.org", "join", false),
+            ("$unknown-member", "@bob:example.org", "unknown", false),
+        ] {
+            let member = store(pdu(
+                id,
+                "m.room.member",
+                Some(target),
+                serde_json::json!({"membership": membership}),
+            ))
+            .await;
+            let result = examine(snapshot(&member, &[&member]).await).await;
+            if provisional {
+                assert!(result.unwrap().is_none(), "{id}");
+            } else {
+                assert!(result.is_err(), "{id}");
+            }
+        }
+        let full = snapshot(&invite, &[&create, &invite]).await;
+        assert_eq!(
+            examine(full).await.unwrap().unwrap().get(&create_field),
+            Some(&create.event_id)
+        );
+        let partial = store(pdu(
+            "$prejoin-topic",
+            "m.room.topic",
+            Some(""),
+            serde_json::json!({"topic":"not an invite"}),
+        ))
+        .await;
+        assert!(examine(snapshot(&invite, &[&partial]).await).await.is_err());
+        // A missing event body must not turn a frame into a valid invite stub.
+        diesel::delete(event_datas::table.filter(event_datas::event_id.eq(&invite.event_id)))
+            .execute(&mut crate::data::db())
+            .await
+            .unwrap();
+        assert!(examine(stub).await.is_err());
     }
 
     #[tokio::test]

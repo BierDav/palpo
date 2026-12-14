@@ -12,6 +12,8 @@ pub mod room_alias_id;
 pub mod room_id;
 pub mod room_id_or_alias_id;
 pub mod room_version_id;
+#[cfg(feature = "unstable-msc4143")]
+pub mod rtc_slot_id;
 pub mod server_name;
 pub mod server_signing_key_version;
 pub mod space_child_order;
@@ -25,7 +27,6 @@ pub const MAX_BYTES: usize = 255;
 
 /// Checks if an identifier is valid.
 fn validate_id(id: &str, first_byte: u8) -> Result<(), Error> {
-    #[cfg(not(feature = "compat-arbitrary-length-ids"))]
     if id.len() > MAX_BYTES {
         return Err(Error::MaximumLengthExceeded);
     }

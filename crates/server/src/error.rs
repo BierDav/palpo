@@ -4,7 +4,10 @@ use std::string::FromUtf8Error;
 use std::sync::OnceLock;
 
 use async_trait::async_trait;
-use salvo::http::{Method, StatusCode, StatusError};
+#[cfg(feature = "openapi")]
+use salvo::http::StatusError;
+use salvo::http::{Method, StatusCode};
+#[cfg(feature = "openapi")]
 use salvo::oapi::{self, EndpointOutRegister, ToSchema};
 use salvo::prelude::{Depot, Request, Response, Writer};
 use thiserror::Error;
@@ -204,13 +207,15 @@ impl Writer for AppError {
             Self::Public(msg) => MatrixError::unknown(msg),
             Self::Internal(msg) => {
                 error!(error = %msg, "internal error");
-                if cfg!(debug_assertions) {
+                let mut error = if cfg!(debug_assertions) {
                     MatrixError::unknown(format!("internal error: {msg}"))
                 } else {
                     // Internal messages may carry paths, queries or upstream
                     // details; production clients get a stable message.
                     MatrixError::unknown("internal server error")
-                }
+                };
+                error.status_code = Some(StatusCode::INTERNAL_SERVER_ERROR);
+                error
             }
             Self::StickySync(error) => {
                 error!(error = ?error, "failed to load sticky sync data");
@@ -307,6 +312,7 @@ impl Writer for AppError {
         matrix.write(req, depot, res).await;
     }
 }
+#[cfg(feature = "openapi")]
 impl EndpointOutRegister for AppError {
     fn register(components: &mut oapi::Components, operation: &mut oapi::Operation) {
         operation.responses.insert(

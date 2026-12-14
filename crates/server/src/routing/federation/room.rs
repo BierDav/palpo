@@ -1,4 +1,4 @@
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use serde_json::value::to_raw_value;
 
@@ -49,7 +49,8 @@ pub fn router() -> Router {
 /// Returns a snapshot (current state + auth chain + recent messages) of a
 /// world-readable room so a remote server can render a preview for a user who
 /// has not joined it. Lightweight federated peek in the spirit of MSC2444.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn peek(_aa: AuthArgs, args: PeekReqArgs, depot: &mut Depot) -> JsonResult<PeekResBody> {
     // Authenticated as a federating server by the auth hoop.
     let origin = depot.origin()?;
@@ -118,7 +119,8 @@ async fn peek(_aa: AuthArgs, args: PeekReqArgs, depot: &mut Depot) -> JsonResult
 /// Start or renew an ongoing peek subscription (MSC2444). Records the requesting
 /// server so it receives new room events, and returns the full current state +
 /// auth chain + recent messages so the peer can build a local copy of the room.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn peek_start(
     _aa: AuthArgs,
     args: PeekSubReqArgs,
@@ -200,7 +202,8 @@ async fn peek_start(
 
 /// #DELETE /_matrix/federation/v1/peek/{room_id}/{peek_id}
 /// Cancel an ongoing peek subscription (MSC2444).
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn peek_cancel(_aa: AuthArgs, args: PeekSubReqArgs, depot: &mut Depot) -> EmptyResult {
     let origin = depot.origin()?.clone();
     fed_peek::unregister_peeking_server(&args.room_id, &origin, &args.peek_id).await?;
@@ -302,9 +305,41 @@ const PEEK_STATE_TYPES: &[StateEventType] = &[
     StateEventType::RoomHistoryVisibility,
 ];
 
+/// Resolve the state event IDs immediately *before* `event_id` as required by
+/// the Matrix federation `/state` and `/state_ids` endpoints.
+async fn state_ids_before_event(
+    room_id: &RoomId,
+    event_id: &EventId,
+) -> AppResult<Vec<OwnedEventId>> {
+    match state::get_pdu_before_frame_id(event_id).await {
+        Ok(frame_id) => Ok(state::get_full_state_ids(frame_id)
+            .await?
+            .into_values()
+            .collect()),
+        Err(e) if e.is_not_found() => {
+            let pdu = timeline::get_pdu(event_id).await?;
+            if pdu.state_key.is_none() {
+                let frame_id = state::get_pdu_frame_id(event_id).await?;
+                return Ok(state::get_full_state_ids(frame_id)
+                    .await?
+                    .into_values()
+                    .collect());
+            }
+            let room_version = room::get_version(room_id).await?;
+            let version_rules = room::get_version_rules(&room_version)?;
+            let state_ids = crate::event::resolver::resolve_state_at_incoming(&pdu, &version_rules)
+                .await?
+                .ok_or_else(|| MatrixError::not_found("state before event is unavailable"))?;
+            Ok(state_ids.into_values().collect())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// #GET /_matrix/federation/v1/state/{room_id}
-/// Retrieves the current state of the room.
-#[endpoint]
+/// Retrieves a snapshot of the room's state immediately before `event_id`.
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_state(
     _aa: AuthArgs,
     args: RoomStateReqArgs,
@@ -313,45 +348,36 @@ async fn get_state(
     let origin = depot.origin()?;
     super::event::check_room_event_access(origin, &args.room_id, &args.event_id).await?;
 
-    let state_hash = state::get_pdu_frame_id(&args.event_id).await?;
-
-    let mut pdus = Vec::new();
-    for id in state::get_full_state_ids(state_hash).await?.into_values() {
-        match timeline::get_pdu_json(&id).await {
-            Ok(Some(json)) => {
-                pdus.push(sending::convert_to_outgoing_federation_event(json).await);
-            }
-            Ok(None) => {
-                error!("Could not find event json for state event {id} in db");
-            }
-            Err(e) => {
-                error!("Failed to load state event {id} from db: {e}");
-            }
-        }
-    }
+    let state_ids = state_ids_before_event(&args.room_id, &args.event_id).await?;
 
     let auth_chain_ids =
-        room::auth_chain::get_auth_chain_ids(&args.room_id, [&*args.event_id].into_iter()).await?;
+        room::auth_chain::get_auth_chain_ids(&args.room_id, state_ids.iter().map(AsRef::as_ref))
+            .await?;
+    let pdus = required_state_pdus(&state_ids).await?;
+    let auth_chain = required_state_pdus(&auth_chain_ids).await?;
+    json_ok(RoomStateResBody { auth_chain, pdus })
+}
 
-    let mut auth_chain = Vec::new();
-    for id in auth_chain_ids.into_iter() {
-        match timeline::get_pdu_json(&id).await {
-            Ok(Some(json)) => {
-                auth_chain.push(crate::sending::convert_to_outgoing_federation_event(json).await);
-            }
-            Ok(None) => {
-                error!("Could not find event json for {id} in db::");
-            }
-            Err(_) => {}
+// A missing body is not evidence that the corresponding state key was absent.
+async fn required_state_pdus(ids: &[OwnedEventId]) -> AppResult<Vec<Box<RawJsonValue>>> {
+    let mut pdus = Vec::with_capacity(ids.len());
+    for chunk in ids.chunks(512) {
+        let stored = timeline::load_pdu_json_batch(chunk).await?;
+        for id in chunk {
+            let json = stored
+                .get(id)
+                .await?
+                .ok_or_else(|| MatrixError::not_found("room state event unavailable"))?;
+            pdus.push(sending::convert_to_outgoing_federation_event(json).await);
         }
     }
-
-    json_ok(RoomStateResBody { auth_chain, pdus })
+    Ok(pdus)
 }
 
 /// #GET /_matrix/federation/v1/publicRooms
 /// Lists the public rooms on this server.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_public_rooms(
     _aa: AuthArgs,
     args: PublicRoomsReqArgs,
@@ -380,7 +406,8 @@ async fn get_public_rooms(
 
 /// #POST /_matrix/federation/v1/publicRooms
 /// Lists the public rooms on this server.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_filtered_public_rooms(
     _aa: AuthArgs,
     args: JsonBody<PublicRoomsReqBody>,
@@ -399,7 +426,8 @@ async fn get_filtered_public_rooms(
 /// # `PUT /_matrix/federation/v1/send_knock/{roomId}/{eventId}`
 ///
 /// Submits a signed knock event.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn send_knock(
     _aa: AuthArgs,
     args: SendKnockReqArgs,
@@ -560,7 +588,8 @@ async fn send_knock(
 /// # `GET /_matrix/federation/v1/make_knock/{room_id}/{user_id}`
 ///
 /// Creates a knock template.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn make_knock(
     _aa: AuthArgs,
     args: MakeKnockReqArgs,
@@ -629,8 +658,9 @@ async fn make_knock(
 }
 
 /// #GET /_matrix/federation/v1/state_ids/{room_id}
-/// Retrieves the current state of the room.
-#[endpoint]
+/// Retrieves the state event IDs immediately before `event_id`.
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_state_at_event(
     depot: &mut Depot,
     args: RoomStateAtEventReqArgs,
@@ -639,23 +669,16 @@ async fn get_state_at_event(
 
     crate::federation::access_check(origin, &args.room_id, Some(&args.event_id)).await?;
 
-    let frame_id = state::get_pdu_frame_id(&args.event_id).await?;
+    let pdu_ids = state_ids_before_event(&args.room_id, &args.event_id).await?;
 
-    let pdu_ids = state::get_full_state_ids(frame_id)
-        .await?
-        .into_values()
-        .map(|id| (*id).to_owned())
-        .collect();
-
-    let auth_chain_ids =
-        crate::room::auth_chain::get_auth_chain_ids(&args.room_id, [&*args.event_id].into_iter())
-            .await?;
+    let auth_chain_ids = crate::room::auth_chain::get_auth_chain_ids(
+        &args.room_id,
+        pdu_ids.iter().map(AsRef::as_ref),
+    )
+    .await?;
 
     json_ok(RoomStateIdsResBody {
-        auth_chain_ids: auth_chain_ids
-            .into_iter()
-            .map(|id| (*id).to_owned())
-            .collect(),
+        auth_chain_ids,
         pdu_ids,
     })
 }

@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use diesel::prelude::*;
 use horme::{OptionalExtension as _, RunQueryDsl};
 use palpo_core::Direction;
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use serde_json::json;
 use serde_json::value::to_raw_value;
@@ -35,7 +35,8 @@ use crate::{
 /// Gets a single event.
 ///
 /// - The event must be visible to the user under the room's history visibility
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn get_room_event(
     _aa: AuthArgs,
     args: RoomEventReqArgs,
@@ -84,7 +85,8 @@ pub(super) async fn get_room_event(
 
 /// #POST /_matrix/client/r0/rooms/{room_id}/report/{event_id}
 /// Reports an inappropriate event to homeserver admins
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn report(
     _aa: AuthArgs,
     args: RoomEventReqArgs,
@@ -170,7 +172,8 @@ pub(super) async fn report(
 ///
 /// - Only works if the user is joined (TODO: always allow, but only show events if the user was
 /// joined, depending on history_visibility)
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn get_context(
     _aa: AuthArgs,
     args: ContextReqArgs,
@@ -363,7 +366,8 @@ pub(super) async fn get_context(
 
 /// #PUT /_matrix/client/r0/rooms/{room_id}/redact/{event_id}/{txn_id}
 /// Tries to send a redaction event into the room.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn send_redact(
     _aa: AuthArgs,
     args: RedactEventReqArgs,
@@ -398,8 +402,6 @@ pub(super) async fn send_redact(
             event_type: TimelineEventType::RoomRedaction,
             content: to_raw_value(&content).expect("event is valid, we just created it"),
             redacts,
-            unsigned: [("transaction_id".to_owned(), to_raw_value(&args.txn_id)?)].into(),
-            transaction_device: authed.device_id().map(ToOwned::to_owned),
             ..Default::default()
         },
         authed.user_id(),
@@ -409,10 +411,8 @@ pub(super) async fn send_redact(
         Some((&endpoint, &args.txn_id, authed.device_id())),
     )
     .await?
-    .pdu
-    .event_id;
+    .into_event_id();
 
-    let event_id = (*event_id).to_owned();
     json_ok(RedactEventResBody { event_id })
 }
 
@@ -517,7 +517,8 @@ async fn find_visible_local_event_for_timestamp(
 }
 
 /// #GET /_matrix/client/r0/rooms/{room_id}/timestamp_to_event
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn timestamp_to_event(
     _aa: AuthArgs,
     args: TimestampToEventReqArgs,
@@ -606,15 +607,16 @@ pub(super) async fn timestamp_to_event(
         )
         .await?;
 
-        // Per the spec, after finding the event the server "should try to
-        // backfill this event". Fetching the single event above leaves it as an
-        // outlier whenever its prev_events aren't local yet, which keeps it out
-        // of `/messages` pagination (the timeline page stops at the gap). Pull
-        // the surrounding history so the event becomes a connected, non-outlier
-        // timeline event that subsequent backward pagination can return.
-        if let Err(e) =
-            timeline::backfill_from_extremities(&args.room_id, std::slice::from_ref(&event_id), 100)
-                .await
+        // Backfill from the result to recover its predecessors for pagination.
+        // When looking forward across a backward gap, also start from the local
+        // candidate: its predecessors can connect the remote event to a later
+        // join, which is needed to authorize access under shared history.
+        let mut extremities = Vec::new();
+        if is_event_next_to_backward_gap && let Some((local_event_id, _)) = &local_event {
+            extremities.push(local_event_id.clone());
+        }
+        extremities.push(event_id.clone());
+        if let Err(e) = timeline::backfill_from_extremities(&args.room_id, &extremities, 100).await
         {
             warn!("failed to backfill history around timestamp_to_event result: {e}");
         }
@@ -781,15 +783,66 @@ mod transaction_tests {
             .execute(&mut crate::data::db())
             .await
             .unwrap();
-        let (status, message) = request(
-            &service,
-            TestClient::put(format!(
-                "http://localhost/rooms/{room}/send/m.room.message/shared"
-            ))
-            .json(&json!({"msgtype":"m.text","body":"target"})),
-        )
-        .await;
+        // Fail the receipt after /send publishes, then retry with a different body.
+        // Both retries must recover the original event from trusted metadata.
+        let send_url = format!("http://localhost/rooms/{room}/send/m.room.message/shared");
+        let send =
+            |body: &str| TestClient::put(&send_url).json(&json!({"msgtype":"m.text","body":body}));
+        crate::data::checkout()
+            .await
+            .unwrap()
+            .batch_execute(
+                "CREATE FUNCTION fail_send_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN
+                     IF NEW.endpoint = 'room/send/m.room.message' AND NEW.txn_id = 'shared' THEN
+                         RAISE EXCEPTION 'injected send receipt failure';
+                     END IF;
+                     RETURN NEW;
+                 END $$;
+                 CREATE TRIGGER fail_send_receipt BEFORE INSERT ON event_idempotents
+                 FOR EACH ROW EXECUTE FUNCTION fail_send_receipt();",
+            )
+            .await
+            .unwrap();
+        let failed = request(&service, send("target")).await;
+        assert_eq!(
+            failed.0,
+            Some(StatusCode::INTERNAL_SERVER_ERROR),
+            "{failed:?}"
+        );
+        crate::data::checkout()
+            .await
+            .unwrap()
+            .batch_execute(
+                "DROP TRIGGER fail_send_receipt ON event_idempotents;
+                 DROP FUNCTION fail_send_receipt();",
+            )
+            .await
+            .unwrap();
+        let original = events::table
+            .filter(events::room_id.eq(room))
+            .filter(events::ty.eq("m.room.message"))
+            .filter(events::is_outlier.eq(false))
+            .select(events::id)
+            .first::<crate::core::OwnedEventId>(&mut crate::data::db())
+            .await
+            .unwrap();
+        let ((status, message), (other_status, other)) = tokio::join!(
+            request(&service, send("changed")),
+            request(&service, send("another retry"))
+        );
         assert_eq!(status, Some(StatusCode::OK), "{message}");
+        assert_eq!(other_status, Some(StatusCode::OK), "{other}");
+        assert_eq!(message["event_id"], original.as_str());
+        assert_eq!(other["event_id"], original.as_str());
+        let messages = events::table
+            .filter(events::room_id.eq(room))
+            .filter(events::ty.eq("m.room.message"))
+            .count()
+            .get_result::<i64>(&mut crate::data::db())
+            .await
+            .unwrap();
+        assert_eq!(messages, 1, "send retries must not append another PDU");
         let target = message["event_id"].as_str().unwrap();
         let url = format!("http://localhost/rooms/{room}/redact/{target}/shared");
         let (first, second) = tokio::join!(
@@ -982,5 +1035,33 @@ mod transaction_tests {
             metadata["transaction_endpoint"],
             format!("room/redact/{target}")
         );
+
+        // A receipt must remain usable even after the original message and
+        // its queued delivery have been removed. Later redactions moved the tip.
+        let room_id = crate::core::RoomId::parse(room).unwrap();
+        crate::data::room::timeline::purge_room_history(&room_id, i64::MAX)
+            .await
+            .unwrap();
+        let remaining = event_datas::table
+            .filter(event_datas::event_id.eq(target))
+            .count()
+            .get_result::<i64>(&mut crate::data::db())
+            .await
+            .unwrap();
+        assert_eq!(remaining, 0, "the original payload should be purged");
+        diesel::delete(outgoing_requests::table.filter(outgoing_requests::pdu_id.eq(target)))
+            .execute(&mut crate::data::db())
+            .await
+            .unwrap();
+        let (status, replay) = request(&service, send("after purge")).await;
+        assert_eq!(status, Some(StatusCode::OK), "{replay}");
+        assert_eq!(replay["event_id"], original.as_str());
+        let queued = outgoing_requests::table
+            .filter(outgoing_requests::pdu_id.eq(target))
+            .count()
+            .get_result::<i64>(&mut crate::data::db())
+            .await
+            .unwrap();
+        assert_eq!(queued, 0, "purged events cannot be delivered");
     }
 }

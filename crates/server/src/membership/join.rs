@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,8 +15,8 @@ use crate::appservice::RegistrationInfo;
 use crate::core::UnixMillis;
 use crate::core::client::membership::{JoinRoomResBody, ThirdPartySigned};
 use crate::core::device::DeviceListUpdateContent;
-use crate::core::events::TimelineEventType;
 use crate::core::events::room::member::{MembershipState, RoomMemberEventContent};
+use crate::core::events::{StateEventType, TimelineEventType};
 use crate::core::federation::membership::{
     MakeJoinReqArgs, MakeJoinResBody, SendJoinArgs, SendJoinReqBody, SendJoinResBodyV2,
 };
@@ -44,6 +44,60 @@ const MAX_SEND_JOIN_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 const MAKE_JOIN_INVITE_RACE_RETRY_LIMIT: usize = 3;
 const MAKE_JOIN_INVITE_RACE_RETRY_MESSAGE: &str = "cannot join a room that is not `public`";
+
+// Membership notifications can precede the first full room snapshot. Never
+// treat an unreadable frame or a partial room with other state as a placeholder.
+pub(crate) async fn competing_join_state(
+    room_id: &RoomId,
+    create_field: i64,
+) -> AppResult<Option<IndexMap<i64, OwnedEventId>>> {
+    let Some(frame) = data::room::get_room_frame_id(room_id, None).await? else {
+        return Ok(None);
+    };
+    let current = state::get_full_state_ids(frame).await?;
+    if current.contains_key(&create_field) {
+        return Ok(Some(current));
+    }
+    let ids: Vec<_> = current.values().cloned().collect();
+    let members = timeline::get_pdus(&ids).await?;
+    if ids.is_empty() || members.len() != ids.len() {
+        return Err(AppError::internal("incomplete pre-join state"));
+    }
+    for member in members {
+        if member.room_id != room_id
+            || member.event_ty != TimelineEventType::RoomMember
+            || member.rejected()
+            || member.state_key.is_none()
+            // A resident also sends withdrawals and bans to the target server.
+            || !matches!(
+                member.get_content::<RoomMemberEventContent>()?.membership,
+                MembershipState::Invite | MembershipState::Knock | MembershipState::Leave | MembershipState::Ban
+            )
+        {
+            return Err(AppError::internal("room state lacks its create event"));
+        }
+    }
+    Ok(None)
+}
+
+fn is_room_create_event(event_value: &CanonicalJsonObject) -> bool {
+    event_value.get("type").and_then(|ty| ty.as_str()) == Some("m.room.create")
+        && event_value.get("state_key").and_then(|key| key.as_str()) == Some("")
+}
+
+fn can_discard_unverifiable_join_event(
+    event_id: &EventId,
+    is_create: bool,
+    join_auth_events: &[OwnedEventId],
+    error: &AppError,
+) -> bool {
+    !is_create
+        && !join_auth_events.iter().any(|id| id == event_id)
+        && matches!(
+            error,
+            AppError::Matrix(err) if err.kind == crate::core::error::ErrorKind::InvalidParam
+        )
+}
 
 pub async fn join_room(
     sender: &DbUser,
@@ -356,7 +410,9 @@ pub async fn join_room(
     let mut ordered_pdus: Vec<_> = parsed_pdus.into_iter().collect();
     ordered_pdus
         .sort_by_key(|(_, value)| value.get("depth").and_then(|v| v.as_integer()).unwrap_or(0));
+    let mut dropped_events = HashSet::new();
     for (event_id, event_value) in ordered_pdus {
+        let is_create = is_room_create_event(&event_value);
         if let Err(e) = process_join_response_pdu(
             &remote_server,
             &event_id,
@@ -366,20 +422,50 @@ pub async fn join_room(
         )
         .await
         {
-            error!("failed to process incoming events for join: {e}");
+            // Unverifiable historical events (missing/bad signatures or
+            // unobtainable keys) in /send_join must not block joining unless
+            // the join event itself directly depends on them for authorization.
+            // Drop them before the batch read so we never fall back to a cached
+            // copy or include an unverified event in room state.
+            if can_discard_unverifiable_join_event(
+                &event_id,
+                is_create,
+                &parsed_join_pdu.auth_events,
+                &e,
+            ) {
+                warn!("discarding unverifiable send_join event {event_id}: {e}");
+                dropped_events.insert(event_id);
+            } else {
+                return Err(e);
+            }
         }
     }
 
     info!("collecting validated send_join response room_state");
-    for pdu in timeline::get_pdus(&state_event_ids).await? {
-        if pdu.rejected() {
-            continue;
+    state_event_ids.retain(|id| !dropped_events.contains(id));
+    let pdus = timeline::get_pdus(&state_event_ids).await?;
+    if pdus.len() != state_event_ids.len() {
+        return Err(AppError::internal("missing send_join state event"));
+    }
+    for pdu in pdus {
+        if pdu.rejected() || pdu.room_id != room_id {
+            return Err(AppError::internal("invalid send_join state event"));
         }
-        if let Some(state_key) = &pdu.state_key {
-            let state_key_id =
-                state::ensure_field_id(&pdu.event_ty.to_string().into(), state_key).await?;
-            state.insert(state_key_id, (pdu.event_id.clone(), pdu.event_sn));
+        let key = pdu
+            .state_key
+            .as_deref()
+            .ok_or_else(|| AppError::internal("missing send_join state key"))?;
+        let field = state::ensure_field_id(&pdu.event_ty.to_string().into(), key).await?;
+        if state
+            .insert(field, (pdu.event_id.clone(), pdu.event_sn))
+            .is_some()
+        {
+            return Err(AppError::internal("duplicate send_join state field"));
         }
+    }
+    let create_field = state::get_field_id(&StateEventType::RoomCreate, "").await?;
+    if !state.contains_key(&create_field) {
+        return Err(AppError::internal("send_join state lacks its create event"));
     }
 
     info!("running send_join auth check");
@@ -392,21 +478,25 @@ pub async fn join_room(
     let guards = crate::data::coordination_connect()
         .transaction::<_, AppError, _>(async |conn| {
             crate::data::room::timeline::lock_event_append(conn, room_id).await?;
-            let (new_room_state, guards) = match room::get_frame_id(room_id, None).await {
-                Ok(_) => {
-                    let incoming_state: IndexMap<i64, OwnedEventId> =
-                        state.iter().map(|(k, (id, _))| (*k, id.clone())).collect();
-                    crate::event::resolver::resolve_state(room_id, &room_version, incoming_state)
-                        .await?
+            let (new_room_state, guards) = match competing_join_state(room_id, create_field).await?
+            {
+                Some(current) => {
+                    let incoming = state.iter().map(|(k, (id, _))| (*k, id.clone())).collect();
+                    crate::event::resolver::resolve_with_current(
+                        room_id,
+                        &room_version,
+                        current,
+                        incoming,
+                    )
+                    .await?
                 }
-                Err(e) if e.is_not_found() => {
+                None => {
                     let compressed: state::CompressedState = state
                         .iter()
                         .map(|(k, (_id, event_sn))| CompressedEvent::new(*k, *event_sn))
                         .collect();
                     (Arc::new(compressed), Vec::new())
                 }
-                Err(e) => return Err(e),
             };
             let DeltaInfo {
                 frame_id,
@@ -996,6 +1086,61 @@ mod device_list_producer_tests {
             "the actual join producer swallowed a durable queue failure"
         );
         assert_eq!(data::curr_sn().await.unwrap(), before);
+    }
+
+    #[test]
+    fn unverifiable_send_join_event_discard_policy() {
+        let create_id: OwnedEventId = "$create".try_into().unwrap();
+        let join_rules_id: OwnedEventId = "$join_rules".try_into().unwrap();
+        let name_id: OwnedEventId = "$name".try_into().unwrap();
+        let member_id: OwnedEventId = "$member".try_into().unwrap();
+        let join_auth_events = vec![create_id.clone(), join_rules_id.clone()];
+        let sig_err: AppError = MatrixError::invalid_param("signature verification failed").into();
+        let internal_err = AppError::internal("database failure");
+
+        let make_obj = |ty: &str, state_key: &str| {
+            let mut obj = CanonicalJsonObject::new();
+            obj.insert("type".into(), CanonicalJsonValue::String(ty.into()));
+            obj.insert(
+                "state_key".into(),
+                CanonicalJsonValue::String(state_key.into()),
+            );
+            obj
+        };
+
+        // Unverifiable room metadata and historical non-auth member events are discarded.
+        assert!(can_discard_unverifiable_join_event(
+            &name_id,
+            is_room_create_event(&make_obj("m.room.name", "")),
+            &join_auth_events,
+            &sig_err,
+        ));
+        assert!(can_discard_unverifiable_join_event(
+            &member_id,
+            is_room_create_event(&make_obj("m.room.member", "@charlie:example.org")),
+            &join_auth_events,
+            &sig_err,
+        ));
+
+        // Direct join authorization dependencies, m.room.create, and storage errors fail the join.
+        assert!(!can_discard_unverifiable_join_event(
+            &create_id,
+            is_room_create_event(&make_obj("m.room.create", "")),
+            &join_auth_events,
+            &sig_err,
+        ));
+        assert!(!can_discard_unverifiable_join_event(
+            &join_rules_id,
+            is_room_create_event(&make_obj("m.room.join_rules", "")),
+            &join_auth_events,
+            &sig_err,
+        ));
+        assert!(!can_discard_unverifiable_join_event(
+            &name_id,
+            is_room_create_event(&make_obj("m.room.name", "")),
+            &join_auth_events,
+            &internal_err,
+        ));
     }
 
     #[test]

@@ -123,7 +123,7 @@ fn missing_events_http_recovery_requires_usable_predecessors() {
         .unwrap();
 }
 
-async fn setup_room() -> OwnedRoomId {
+async fn setup_room(version: &'static str) -> OwnedRoomId {
     crate::test_database::init();
     // Disallow the sentinel destination. If an incomplete live recovery reaches
     // the state-fetch path, it cannot contact any external server and the test
@@ -159,7 +159,7 @@ async fn setup_room() -> OwnedRoomId {
     let mut created = tokio::spawn(async move {
         TestClient::post("http://localhost/_matrix/client/v3/createRoom")
             .add_header("Authorization", "Bearer missing-events-token", true)
-            .json(&json!({"room_version":"11", "preset":"public_chat"}))
+            .json(&json!({"room_version":version, "preset":"public_chat"}))
             .send(router)
             .await
     })
@@ -171,7 +171,7 @@ async fn setup_room() -> OwnedRoomId {
 }
 
 async fn recovery_cases() {
-    let room_id = setup_room().await;
+    let room_id = setup_room("11").await;
     let unknown: OwnedEventId = "$unknown-predecessor".try_into().unwrap();
     let (template, _) = pending(&room_id, "template").await;
 
@@ -585,12 +585,25 @@ async fn recovery_cases() {
             .unwrap(),
         0
     );
+    // The resident may supply only the signed redaction, both on join and
+    // on retry. Its cached body must not suppress outlier reauthorization.
+    let rules = crate::room::get_version_rules(&RoomVersionId::V11).unwrap();
+    let original = imported_state;
+    let imported_state =
+        crate::core::serde::canonical_json::redact(original.clone(), &rules.redaction, None)
+            .unwrap();
+    assert!(matches!(
+        crate::server_key::verify_event(&imported_state, &RoomVersionId::V11)
+            .await
+            .unwrap(),
+        crate::core::signatures::Verified::Signatures
+    ));
     crate::event::handler::process_join_response_pdu(
         REMOTE.try_into().unwrap(),
         &imported_id,
         &room_id,
         &RoomVersionId::V11,
-        imported_state,
+        imported_state.clone(),
     )
     .await
     .unwrap();
@@ -603,6 +616,167 @@ async fn recovery_cases() {
     );
     assert_eq!(imported.event_ty.to_string(), "m.room.topic");
     assert_eq!(imported.state_key.as_deref(), Some(""));
+
+    // /state supplies auth ancestry, not the historical messages between state
+    // events. A pending send_join outlier can be authorized without publishing it.
+    let local_body = crate::room::timeline::get_pdu_json(&imported_id)
+        .await
+        .unwrap()
+        .unwrap();
+    for body in [&imported_state, &original] {
+        // The second retry receives a hash-valid original after a local
+        // redaction. Reauthorization must not restore the removed content.
+        diesel::update(events::table.find(&imported_id))
+            .set((events::is_redacted.eq(true), events::soft_failed.eq(true)))
+            .execute(&mut crate::data::db())
+            .await
+            .unwrap();
+        let recovered = crate::event::fetching::process_state_response(
+            REMOTE.try_into().unwrap(),
+            &room_id,
+            &RoomVersionId::V11,
+            &OwnedEventId::try_from("$snapshot-after-import").unwrap(),
+            crate::core::federation::event::RoomStateResBody {
+                auth_chain: Vec::new(),
+                pdus: vec![serde_json::value::to_raw_value(body).unwrap()],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered.state_events.values().next(), Some(&imported_id));
+        let stored = crate::room::timeline::get_pdu(&imported_id).await.unwrap();
+        assert!(
+            stored.is_outlier && !stored.soft_failed && !stored.rejected() && !stored.is_backfill
+        );
+        assert_eq!(stored.event_sn, imported.event_sn);
+
+        assert_eq!(
+            crate::room::timeline::get_pdu_json(&imported_id)
+                .await
+                .unwrap()
+                .unwrap(),
+            local_body
+        );
+    }
+
+    // A repeat send_join must reuse authorized redactions and also recover
+    // pending imports without reinstating the original topic.
+    for (pending, body) in [
+        (false, &imported_state),
+        (true, &imported_state),
+        (true, &original),
+    ] {
+        diesel::update(events::table.find(&imported_id))
+            .set(events::soft_failed.eq(pending))
+            .execute(&mut crate::data::db())
+            .await
+            .unwrap();
+        crate::event::handler::process_join_response_pdu(
+            REMOTE.try_into().unwrap(),
+            &imported_id,
+            &room_id,
+            &RoomVersionId::V11,
+            body.clone(),
+        )
+        .await
+        .unwrap();
+        let stored = crate::room::timeline::get_pdu(&imported_id).await.unwrap();
+        assert!(stored.is_outlier && !stored.soft_failed && !stored.rejected());
+        assert_eq!(stored.event_sn, imported.event_sn);
+        assert_eq!(
+            crate::room::timeline::get_pdu_json(&imported_id)
+                .await
+                .unwrap()
+                .unwrap(),
+            local_body
+        );
+    }
+
+    // Successful join authorization survives redaction. A repeat import
+    // uses the local verdict even if the original content is unavailable.
+    let (_, mut profile) = PduBuilder {
+        event_type: "m.room.member".into(),
+        state_key: Some("@alice:missing.example".to_owned()),
+        content: serde_json::value::to_raw_value(
+            &json!({"membership":"join","displayname":"profile"}),
+        )
+        .unwrap(),
+        ..Default::default()
+    }
+    .hash_sign(
+        &UserId::parse("@alice:missing.example").unwrap(),
+        &room_id,
+        &RoomVersionId::V11,
+    )
+    .await
+    .unwrap();
+    profile.remove("event_id");
+    let profile_id = crate::event::gen_event_id(&profile, &RoomVersionId::V11).unwrap();
+    crate::event::handler::process_join_response_pdu(
+        REMOTE.try_into().unwrap(),
+        &profile_id,
+        &room_id,
+        &RoomVersionId::V11,
+        profile.clone(),
+    )
+    .await
+    .unwrap();
+    let marked = event_datas::table
+        .find(&profile_id)
+        .select(crate::event::handler::verified_member())
+        .first::<bool>(&mut crate::data::db())
+        .await
+        .unwrap();
+    assert!(marked);
+    let redacted =
+        crate::core::serde::canonical_json::redact(profile, &rules.redaction, None).unwrap();
+    crate::event::handler::process_join_response_pdu(
+        REMOTE.try_into().unwrap(),
+        &profile_id,
+        &room_id,
+        &RoomVersionId::V11,
+        redacted,
+    )
+    .await
+    .unwrap();
+
+    // A signed pre-join membership outlier has no room-auth verdict yet.
+    // Replaying its ID cannot legitimize a v11 membership lacking create.
+    let mut provisional = original.clone();
+    provisional.insert("type".into(), "m.room.member".to_owned().into());
+    provisional.insert(
+        "state_key".into(),
+        "@alice:missing.example".to_owned().into(),
+    );
+    provisional.insert(
+        "content".into(),
+        crate::core::serde::to_canonical_value(json!({"membership":"join"})).unwrap(),
+    );
+    provisional.insert(
+        "auth_events".into(),
+        crate::core::serde::to_canonical_value(json!([])).unwrap(),
+    );
+    crate::server_key::hash_and_sign_event(&mut provisional, &RoomVersionId::V11).unwrap();
+    let id = crate::event::gen_event_id(&provisional, &RoomVersionId::V11).unwrap();
+    let mut cached = provisional.clone();
+    cached.insert("event_id".into(), id.to_string().into());
+    let mut member = outlier(
+        PduEvent::from_json_value(&room_id, &id, serde_json::to_value(&cached).unwrap()).unwrap(),
+    );
+    member.soft_failed = false;
+    member.json_data = cached;
+    member.save_to_database(false).await.unwrap();
+    assert!(
+        crate::event::handler::process_join_response_pdu(
+            REMOTE.try_into().unwrap(),
+            &id,
+            &room_id,
+            &RoomVersionId::V11,
+            provisional,
+        )
+        .await
+        .is_err()
+    );
 
     // With the sentinel transport denied, those paths retain a recoverable
     // outlier instead of returning the new live 503 or permanently rejecting it.
@@ -719,7 +893,8 @@ async fn signed_pending(
 }
 
 async fn pending_state_cases() {
-    let room_id = setup_room().await;
+    let room_id = setup_room("11").await;
+    fetched_state_cases(&room_id).await;
     let remote = REMOTE.try_into().unwrap();
     let missing_auth: OwnedEventId = "$unavailable-auth-B".try_into().unwrap();
     let state_ids_event: OwnedEventId = "$snapshot-predecessor".try_into().unwrap();
@@ -905,4 +1080,203 @@ async fn pending_state_cases() {
             .unwrap(),
         MissingEventsRecovery::Incomplete
     );
+}
+
+async fn fetched_state_cases(room: &RoomId) {
+    use crate::core::federation::event::RoomStateResBody;
+    use crate::event::fetching::process_state_response;
+
+    let origin = REMOTE.try_into().unwrap();
+    let target: OwnedEventId = "$snapshot-target".try_into().unwrap();
+    let (pdu, mut json) = PduBuilder {
+        event_type: "m.room.topic".into(),
+        state_key: Some(String::new()),
+        content: serde_json::value::to_raw_value(&json!({"topic":"fetched topic"})).unwrap(),
+        ..Default::default()
+    }
+    .hash_sign(
+        &UserId::parse("@alice:missing.example").unwrap(),
+        room,
+        &RoomVersionId::V11,
+    )
+    .await
+    .unwrap();
+    json.remove("event_id");
+    let response = |value: &crate::core::serde::CanonicalJsonObject| RoomStateResBody {
+        auth_chain: vec![],
+        pdus: vec![serde_json::value::to_raw_value(value).unwrap()],
+    };
+    let fetch =
+        async |body| process_state_response(origin, room, &RoomVersionId::V11, &target, body).await;
+
+    // A peer returning after-state cannot supply the event as its own predecessor.
+    assert!(
+        process_state_response(
+            origin,
+            room,
+            &RoomVersionId::V11,
+            &pdu.event_id,
+            response(&json)
+        )
+        .await
+        .is_err()
+    );
+    assert!(!crate::room::timeline::has_pdu(&pdu.event_id).await);
+
+    // A new, signed event with a rejected auth reference is persisted for DAG
+    // recovery, but cannot become state, including when it is already cached.
+    let mut refused = child(&pdu, "$refused-auth", &[]);
+    refused.policy_refused = true;
+    let (refused, ..) = refused.save_to_database(true).await.unwrap();
+    assert!(refused.rejected());
+    let mut rejected = json.clone();
+    rejected.insert(
+        "auth_events".into(),
+        crate::core::serde::to_canonical_value([&refused.event_id]).unwrap(),
+    );
+    crate::server_key::hash_and_sign_event(&mut rejected, &RoomVersionId::V11).unwrap();
+    let rejected_id = crate::event::gen_event_id(&rejected, &RoomVersionId::V11).unwrap();
+    assert!(fetch(response(&rejected)).await.is_err());
+    assert!(
+        crate::room::timeline::get_pdu(&rejected_id)
+            .await
+            .unwrap()
+            .rejected()
+    );
+    assert!(fetch(response(&rejected)).await.is_err());
+
+    let snapshot = fetch(response(&json)).await.unwrap();
+    assert_eq!(snapshot.state_events.values().next(), Some(&pdu.event_id));
+    // A payload may disappear while its events row remains. A partial snapshot
+    // must not succeed just because this topic isn't read during membership auth.
+    diesel::delete(event_datas::table.filter(event_datas::event_id.eq(&pdu.event_id)))
+        .execute(&mut crate::data::db())
+        .await
+        .unwrap();
+    assert!(fetch(response(&json)).await.is_err());
+}
+
+#[test]
+#[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL; run this test alone"]
+fn snapshot_reuses_fields_for_member_auth_chain() {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(member_auth_chain())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn member_auth_chain() {
+    use crate::core::events::StateEventType;
+    use crate::core::federation::event::RoomStateResBody;
+    use crate::core::serde::to_canonical_value;
+    use crate::event::fetching::process_state_response;
+    use crate::test_database::sql_spy::SqlSpy;
+
+    let room = setup_room("12").await;
+    let user = UserId::parse("@alice:missing.example").unwrap();
+    let version = &RoomVersionId::V12;
+    let (template, mut value) = PduBuilder {
+        event_type: "m.room.member".into(),
+        state_key: Some(user.to_string()),
+        content: serde_json::value::to_raw_value(&json!({"membership":"join"})).unwrap(),
+        ..Default::default()
+    }
+    .hash_sign(&user, &room, version)
+    .await
+    .unwrap();
+    value.remove("event_id");
+    let frame = data::room::get_room_frame_id(&room, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut member =
+        crate::room::state::get_state_event_id(frame, &StateEventType::RoomMember, user.as_str())
+            .await
+            .unwrap();
+    let mut auth = template.auth_events;
+    let slot = auth.iter().position(|id| id == &member).unwrap();
+    let mut chain = Vec::new();
+    // Like Complement's MSC4297 tests, each profile change authenticates the next.
+    for i in 0..250 {
+        auth[slot] = member.clone();
+        value.insert("auth_events".into(), to_canonical_value(&auth).unwrap());
+        if i > 0 {
+            value.insert("prev_events".into(), to_canonical_value([&member]).unwrap());
+        }
+        value.insert(
+            "depth".into(),
+            to_canonical_value(template.depth + i).unwrap(),
+        );
+        value.insert(
+            "content".into(),
+            to_canonical_value(json!({"membership":"join","displayname":format!("Alice {i}")}))
+                .unwrap(),
+        );
+        crate::server_key::hash_and_sign_event(&mut value, version).unwrap();
+        member = crate::event::gen_event_id(&value, version).unwrap();
+        chain.push(serde_json::value::to_raw_value(&value).unwrap());
+    }
+    let body = RoomStateResBody {
+        pdus: vec![chain.pop().unwrap()],
+        auth_chain: chain,
+    };
+    let spy = SqlSpy::install().await;
+    let start = std::time::Instant::now();
+    let snapshot = process_state_response(
+        REMOTE.try_into().unwrap(),
+        &room,
+        version,
+        &OwnedEventId::try_from("$target").unwrap(),
+        body,
+    )
+    .await
+    .unwrap();
+    let queries = spy.snapshot();
+    let writes = queries
+        .iter()
+        .filter(|q| q.contains("INSERT INTO") && q.contains("room_state_fields"))
+        .count();
+    eprintln!(
+        "snapshot took {:?}, {} queries, {writes} field inserts",
+        start.elapsed(),
+        queries.len()
+    );
+    assert_eq!(snapshot.state_events.values().next(), Some(&member));
+    assert!(writes <= 1, "repeated state field inserts: {writes}");
+
+    // Warm the predecessor chain, then resolve the last change against the
+    // local fork. Neither traversal nor iterative auth should fetch every
+    // generation separately.
+    let predecessor = &auth[slot];
+    let previous = crate::room::auth_chain::get_auth_chain_ids(&room, [&**predecessor].into_iter())
+        .await
+        .unwrap();
+    assert!(previous.len() >= 248);
+    let mut incoming = crate::room::state::get_full_state_ids(frame).await.unwrap();
+    incoming.extend(snapshot.state_events);
+    spy.reset();
+    let started = std::time::Instant::now();
+    let _resolved = crate::event::resolver::resolve_state(&room, version, incoming)
+        .await
+        .unwrap();
+    let queries = spy.snapshot();
+    spy.uninstall().await;
+    let reads = queries
+        .iter()
+        .filter(|q| q.contains("SELECT") && q.contains("event_datas"))
+        .count();
+    eprintln!(
+        "resolution took {:?}, {} queries, {reads} payload reads",
+        started.elapsed(),
+        queries.len()
+    );
+    assert!(reads < 50, "repeated auth chain reads: {reads}");
 }
