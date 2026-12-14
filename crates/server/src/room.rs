@@ -52,6 +52,8 @@ pub mod typing;
 pub mod user;
 pub use current::*;
 pub mod push_action;
+#[cfg(test)]
+mod state_lookup_cache_tests;
 pub mod thread;
 pub use state::get_room_frame_id as get_frame_id;
 
