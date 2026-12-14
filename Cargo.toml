@@ -69,7 +69,7 @@ http-auth = { version = "0.1.10", default-features = false }
 html5ever = "0.40.1"
 http = "1.4.1"
 image = "0.25.10"
-opendal = { version = "0.59.1", default-features = false }
+opendal = { version = "0.60.0", default-features = false }
 indexmap = "2.14.0"
 itertools = "0.15.0"
 # 11.0 made the crypto backend an explicit feature; aws_lc_rs is what 10.x
@@ -85,7 +85,7 @@ language-tags = { version = "0.3.2", features = ["serde"] }
 lru-cache = "0.1.2"
 maplit = "1.0.2"
 mime = "0.3.17"
-mime-infer = "4.0.1"
+mime-infer = "5.0.0"
 # nix = "0.26.1"
 path-slash = "0.2.1"
 percent-encoding = "2"
@@ -108,7 +108,7 @@ ring = "0.17.14"
 # Keep the facade and actual router core on the same exact version. Upgrades
 # must pass crates/server/tests/path_encoding_contract.rs before merging.
 salvo = { version = "=1.2.2", features = ["rustls"]}
-salvo_core = { version = "=1.2.2", default-features = false }
+salvo_core = { version = "=1.3.0", default-features = false }
 sanitize-filename = "0.6.0"
 scheduled-thread-pool = "0.2.7"
 secrecy = "0.10.3"
@@ -117,7 +117,7 @@ subtle = "2.6"
 serde_html_form = "0.4.0"
 serde_ignored = "0.1.14"
 serde_json = { version = "1.0.157" }
-serde-saphyr = { version = "2.0.0" }
+serde-saphyr = { version = "3.0.0" }
 serde_regex = { version = "1.2.0" }
 smallvec = { version = "1.15.1" }
 sha2 = "0.11.0"
@@ -156,6 +156,11 @@ result_large_err = "allow"
 type_complexity = "allow"
 too_many_arguments = "allow"
 large_enum_variant = "allow"
+
+# Complement runs a dev binary and verifies every signature in a federation
+# snapshot. Keep curve arithmetic fast even with debug assertions enabled.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
 
 [profile.release]
 codegen-units = 1
