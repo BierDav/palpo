@@ -291,8 +291,12 @@ async fn deferred_replication_wait_commits_locally_until_a_barrier() {
         "statement_timeout": 500,
     }))
     .unwrap();
-    let server_default = synchronous_commit(&DieselPool::new(&url, &config, 1, "default").unwrap()).await;
-    assert_ne!(server_default, "local", "the test needs a non-local server default");
+    let server_default =
+        synchronous_commit(&DieselPool::new(&url, &config, 1, "default").unwrap()).await;
+    assert_ne!(
+        server_default, "local",
+        "the test needs a non-local server default"
+    );
 
     config.defer_replication_wait = true;
     let pool = DieselPool::new(&url, &config, 1, "deferred").unwrap();
