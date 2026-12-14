@@ -2317,8 +2317,10 @@ async fn process_rooms(
         // invite -> join with timeline_limit=0). Collect/deduplicate it before
         // suppressing idle rooms. Roomless encryption connections still never
         // enter this loop or expand any room state.
+        // A cursor at or past next_batch belongs to the next window, which reports it.
         let read_counts_changed = !is_initial
-            && room::user::last_read_notification(sender_id, room_id).await? >= *room_since_sn;
+            && (*room_since_sn..next_batch)
+                .contains(&room::user::last_read_notification(sender_id, room_id).await?);
         if !is_initial
             && timeline.events.is_empty()
             && required_state.is_empty()
