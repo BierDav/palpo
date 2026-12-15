@@ -235,6 +235,59 @@ async fn quiet_rooms() {
     assert_eq!(rooms_in(&message), named(&[9]), "{message}");
     assert!(examined <= 2, "got {examined}");
 
+    // Opening a room subscribes to it. Only that room is examined again: it is sent with
+    // the subscription's state, and a message elsewhere still arrives alongside.
+    let mut opened = wider.clone();
+    opened["room_subscriptions"] = json!({
+        rooms[7].clone(): {"required_state": [["m.room.power_levels", ""]], "timeline_limit": 20}
+    });
+    send(&rooms[1], "quiet-3").await;
+    let (subscribed, examined) = step(&opened, &mut pos).await;
+    // A change also goes out with the response after the one that first carried it.
+    let returned = rooms_in(&subscribed);
+    assert!(
+        returned.contains(&rooms[1]) && returned.contains(&rooms[7]),
+        "{subscribed}"
+    );
+    assert!(returned.is_subset(&named(&[1, 7, 9])), "{subscribed}");
+    assert!(
+        subscribed["rooms"][&rooms[7]]["required_state"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["type"] == "m.room.power_levels"),
+        "{subscribed}"
+    );
+    // The rooms it returns, and the subscription's own membership check.
+    assert!(examined <= 4, "got {examined}");
+    let (..) = step(&opened, &mut pos).await;
+    send(&rooms[2], "quiet-4").await;
+    let (message, examined) = step(&opened, &mut pos).await;
+    assert!(rooms_in(&message).contains(&rooms[2]), "{message}");
+    assert!(
+        rooms_in(&message).is_subset(&named(&[1, 2, 7])),
+        "{message}"
+    );
+    assert!(examined <= 3, "got {examined}");
+
+    // Closing it again re-examines that room alone.
+    let mut closed = wider.clone();
+    closed["unsubscribe_rooms"] = json!([rooms[7].clone()]);
+    let (unsubscribed, examined) = step(&closed, &mut pos).await;
+    assert!(
+        rooms_in(&unsubscribed).is_subset(&named(&[2, 7])),
+        "{unsubscribed}"
+    );
+    assert!(examined <= 3, "got {examined}");
+
+    // A wider window over the same rooms needs nothing from idle rooms either.
+    let (..) = step(&closed, &mut pos).await;
+    let mut grown = closed.clone();
+    grown["lists"]["all"]["ranges"] = json!([[0, 40]]);
+    let (window, examined) = step(&grown, &mut pos).await;
+    assert!(rooms_in(&window).is_subset(&named(&[2, 7])), "{window}");
+    assert!(examined <= 2, "got {examined}");
+
     spy.assert_coverage().await;
     spy.uninstall().await;
 }
