@@ -43,6 +43,8 @@ mod presence;
 #[cfg(feature = "unstable-msc4262")]
 mod profiles;
 #[cfg(test)]
+mod quiet_rooms_tests;
+#[cfg(test)]
 mod resource_review_tests;
 #[cfg(feature = "unstable-msc4480")]
 mod sticky;
@@ -1994,10 +1996,39 @@ async fn process_rooms(
         &req_body.conn_id,
     )
     .await;
-    let acknowledged = entry.lock().unwrap().required_state_by_room.clone();
+    let (acknowledged, required_state_stable) = {
+        let cached = entry.lock().unwrap();
+        (
+            cached.required_state_by_room.clone(),
+            !cached.required_state_refresh
+                && cached.required_state.is_empty()
+                && cached.required_state_config == required_state_request_config(req_body),
+        )
+    };
     let mut requested_state = RequiredStateMap::new();
     let mut sent_state = RequiredStateMap::new();
     let receipts_enabled = req_body.extensions.receipts.enabled.unwrap_or(false);
+
+    // A room the connection already holds, with its required state acknowledged under the
+    // same configuration, has nothing to send unless something below changed in its window.
+    // Ruling that out takes dozens of queries per room, so for a client that lists every
+    // room it took seconds per request; one statement decides it for all of them.
+    let quiet = if required_state_stable {
+        let candidates: Vec<_> = todo_rooms
+            .iter()
+            .filter(|(room_id, todo)| {
+                todo.room_since_sn != 0
+                    && acknowledged.contains_key(*room_id)
+                    && known_rooms
+                        .values()
+                        .any(|rooms| rooms.contains_key(*room_id))
+            })
+            .map(|(room_id, todo)| (room_id.as_str(), todo.room_since_sn))
+            .collect();
+        quiet_joined_rooms(sender_id, &candidates, next_batch).await?
+    } else {
+        HashSet::new()
+    };
 
     for (
         room_id,
@@ -2009,6 +2040,13 @@ async fn process_rooms(
         },
     ) in todo_rooms
     {
+        if quiet.contains(room_id) {
+            // Its state is unchanged, so what the client acknowledged is still what it holds.
+            if let Some(state) = acknowledged.get(room_id) {
+                requested_state.insert(room_id.clone(), state.clone());
+            }
+            continue;
+        }
         // What a user is sent of a room follows from their membership as it is now, whether a
         // list or a subscription named the room. The invitations were read when this request
         // began, and the user may have joined or declined since. Such a room must not go out
@@ -2453,6 +2491,77 @@ async fn process_rooms(
     }
     Ok((rooms, requested_state, sent_state))
 }
+/// The rooms among `rooms` (room ID and the connection's position in it) that the user
+/// is joined to and in which nothing a room entry reports changed in `[since, next_batch)`:
+/// no live event or sticky delivery, no room account data, no receipt and no move of the
+/// read-count cursor. These are the conditions `process_rooms` checks before it drops an
+/// idle known room, taken conservatively (any receipt counts, private or not).
+async fn quiet_joined_rooms(
+    user_id: &UserId,
+    rooms: &[(&str, Seqnum)],
+    next_batch: Seqnum,
+) -> AppResult<HashSet<OwnedRoomId>> {
+    use diesel::sql_types::{Array, BigInt, Text};
+
+    #[derive(QueryableByName)]
+    struct Quiet {
+        #[diesel(sql_type = Text)]
+        room_id: OwnedRoomId,
+    }
+
+    if rooms.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let (room_ids, since): (Vec<_>, Vec<_>) = rooms.iter().copied().unzip();
+    // The cursor table is small, so a per-room probe would scan it once per room.
+    let rows = diesel::sql_query(
+        "WITH r AS (
+             SELECT * FROM unnest($1::text[], $2::bigint[]) AS r(room_id, since)
+         ), lo AS (
+             SELECT MIN(since) AS sn FROM r
+         ), receipts AS (
+             SELECT room_id, MAX(sn) AS sn FROM event_receipts
+             WHERE sn >= (SELECT sn FROM lo) AND sn < $3
+             GROUP BY room_id
+         ), account AS (
+             SELECT room_id, MAX(occur_sn) AS sn FROM user_datas
+             WHERE user_id = $4 AND room_id IS NOT NULL
+               AND occur_sn >= (SELECT sn FROM lo) AND occur_sn < $3
+             GROUP BY room_id
+         ), cursors AS (
+             SELECT room_id, sn FROM event_receipts_notification_cursors WHERE user_id = $4
+         )
+         SELECT r.room_id FROM r
+         LEFT JOIN receipts x ON x.room_id = r.room_id
+         LEFT JOIN account a ON a.room_id = r.room_id
+         LEFT JOIN cursors c ON c.room_id = r.room_id
+         WHERE (
+                 SELECT m.membership FROM room_users m
+                 WHERE m.user_id = $4 AND m.room_id = r.room_id
+                 ORDER BY m.id DESC LIMIT 1
+             ) = 'join'
+           AND COALESCE(x.sn, -1) < r.since
+           AND COALESCE(a.sn, -1) < r.since
+           AND (c.sn IS NULL OR c.sn < r.since OR c.sn >= $3)
+           AND NOT EXISTS (
+               SELECT 1 FROM event_points p
+               WHERE p.room_id = r.room_id
+                 AND p.live_published_sn >= r.since AND p.live_published_sn < $3
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM event_stickies s
+               WHERE s.room_id = r.room_id AND s.deliver_sn >= r.since AND s.deliver_sn < $3
+           )",
+    )
+    .bind::<Array<Text>, _>(&room_ids)
+    .bind::<Array<BigInt>, _>(&since)
+    .bind::<BigInt, _>(next_batch)
+    .bind::<Text, _>(user_id.as_str())
+    .load::<Quiet>(&mut data::db())
+    .await?;
+    Ok(rows.into_iter().map(|row| row.room_id).collect())
+}
+
 async fn read_receipts_until(
     room_id: &RoomId,
     since_sn: Seqnum,
