@@ -102,6 +102,12 @@ paths = [
 tests = ["deferred_replication_wait_commits_locally_until_a_barrier"]
 
 [[patch]]
+id = "sliding-sync-quiet-rooms"
+summary = "Sliding sync rules out idle known rooms in one statement instead of dozens of queries per room"
+paths = ["crates/server/src/sync_v5.rs", "crates/server/src/sync_v5/quiet_rooms_tests.rs"]
+tests = ["review_idle_known_rooms_are_skipped_and_changes_still_arrive"]
+
+[[patch]]
 id = "regression-suite"
 summary = "The fork's HTTP and Complement regressions"
 paths = ["tests/custom_idle_sync.py", "tests/README.md", "tests/complement/patches/**"]
