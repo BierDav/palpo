@@ -1996,12 +1996,17 @@ async fn process_rooms(
         &req_body.conn_id,
     )
     .await;
+    // A pending refresh of the sent-state record does not make every room unquiet. Whatever
+    // asks for a room's state again drops that room's acknowledged state when the request is
+    // merged -- a new or changed subscription, an unsubscription, a list asking for other
+    // state -- so such a room is never a candidate below. Opening a room adds a subscription;
+    // were that to examine every room again, the client would wait seconds for its next
+    // message. Only a request which another request has since reconfigured is not trusted.
     let (acknowledged, required_state_stable) = {
         let cached = entry.lock().unwrap();
         (
             cached.required_state_by_room.clone(),
-            !cached.required_state_refresh
-                && cached.required_state.is_empty()
+            cached.required_state.is_empty()
                 && cached.required_state_config == required_state_request_config(req_body),
         )
     };
