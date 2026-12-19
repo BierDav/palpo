@@ -245,7 +245,11 @@ async fn quiet_rooms() {
     let membership_batches = spy
         .snapshot()
         .iter()
-        .filter(|sql| sql.contains(r#"SELECT DISTINCT ON ("room_users"."room_id")"#))
+        .filter(|sql| {
+            sql.contains(r#"SELECT DISTINCT ON ("room_users"."room_id")"#)
+                && sql.contains(r#""room_users"."state_data""#)
+                && sql.contains(r#"ORDER BY "room_users"."room_id", "room_users"."id" DESC"#)
+        })
         .count();
     assert_eq!(
         membership_batches, 1,
