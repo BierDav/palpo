@@ -9,6 +9,7 @@ mod media;
 mod register;
 mod registration_token;
 mod room;
+mod room_creation_policy;
 mod scheduled_task;
 mod server_notice;
 mod statistic;
@@ -65,6 +66,13 @@ pub fn router() -> Router {
                 .hoop(require_admin)
                 .get(home)
                 .push(Router::with_path("v1/capabilities").get(capabilities))
+                .push(Router::with_path("v1/readiness").get(admin_readiness))
+                .push(Router::with_path("v1/registration-policy").get(registration_policy))
+                .push(
+                    Router::with_path("v1/room-creation-policy")
+                        .get(room_creation_policy::get)
+                        .put(room_creation_policy::put),
+                )
                 .push(appservice::router())
                 .push(debug::router())
                 .push(event::router())
@@ -99,6 +107,35 @@ async fn home() -> &'static str {
     "Palpo Admin API"
 }
 
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
+async fn registration_policy() -> JsonResult<serde_json::Value> {
+    let conf = crate::config::get();
+    let policy = conf.registration_policy();
+    json_ok(serde_json::json!({
+        "authority": if policy.delegated { "delegated" } else { "palpo" },
+        "registration_mode": policy.mode,
+        "local_registration_enabled": policy.local_enabled(),
+        "guest_registration_enabled": policy.guest_enabled(),
+        "token_required": policy.local_enabled() && policy.token,
+        "jwt_registration_enabled": policy.jwt_enabled(),
+        "oidc_registration_enabled": policy.oidc_enabled()
+    }))
+}
+
+/// A successful request returns a snapshot even when a worker is not ready.
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
+async fn admin_readiness() -> JsonResult<serde_json::Value> {
+    let config = crate::config::get();
+    let (readiness, policy) = crate::readiness::check_with_policy().await;
+    json_ok(serde_json::json!({
+        "readiness": readiness,
+        "federation_enabled": config.enabled_federation().is_some(),
+        "private_room_creation": policy.map(|p| p.effective(config.private_room_creation))
+    }))
+}
+
 /// Vendor admin capabilities are independent of the standard Client-Server versions.
 #[cfg_attr(feature = "openapi", endpoint)]
 #[cfg_attr(not(feature = "openapi"), salvo::handler)]
@@ -106,7 +143,7 @@ async fn capabilities() -> JsonResult<serde_json::Value> {
     json_ok(serde_json::json!({"capabilities": {
         "room_aliases": true, "alias_delete_preserves_state": true, "room_members_pagination": true, "make_room_admin": true, "report_event_details": true,
         "user_suspended": true, "destination_search": true, "media_keep_profiles": true,
-        "bulk_device_deletion": true, "appservice_url_cas": true
+        "readiness": true, "registration_policy": true, "room_creation_policy": true, "bulk_device_deletion": true, "appservice_url_cas": true
     }}))
 }
 

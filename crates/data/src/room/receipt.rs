@@ -13,11 +13,6 @@ use crate::schema::*;
 
 const RECEIPT_STREAM_LOCK: i64 = 0x50414c52435054;
 
-/// [`lock_receipt_snapshot`] for [`crate::stream_lock::locked_stream_sn`].
-pub fn receipt_snapshot_lock() -> crate::stream_lock::StreamLock {
-    crate::stream_lock::StreamLock::Exclusive(RECEIPT_STREAM_LOCK)
-}
-
 /// Wait for receipt publications immediately before capturing a sync token,
 /// after the other stream locks. Writers acquire summary locks before this fence.
 pub async fn lock_receipt_snapshot(conn: &mut AsyncPgConnection) -> DataResult<()> {
@@ -53,31 +48,35 @@ pub async fn publish_receipt_with_conn(
     Ok(())
 }
 
-/// Advance the user's notification cursor for a room after a push-summary
-/// write that publishes no receipt (for example a push action evaluated after
-/// its event was already delivered). Sync uses this cursor to decide whether
-/// per-room and per-thread counts may have changed since a token, so every
-/// summary change must move it. Same lock rules as `publish_receipt_with_conn`.
+/// Advance a user's room notification cursor inside the caller's transaction,
+/// holding the shared receipt stream lock through commit so a sync token
+/// cannot pass an uncommitted notification count change.
 pub async fn publish_notification_change_with_conn(
     conn: &mut AsyncPgConnection,
     user_id: &UserId,
     room_id: &RoomId,
-) -> DataResult<()> {
+) -> DataResult<Seqnum> {
     diesel::sql_query("SELECT pg_advisory_xact_lock_shared($1)")
         .bind::<diesel::sql_types::BigInt, _>(RECEIPT_STREAM_LOCK)
         .execute(conn)
         .await?;
+    let sn = diesel::select(diesel::dsl::sql::<diesel::sql_types::BigInt>(
+        "nextval('occur_sn_seq')",
+    ))
+    .get_result::<Seqnum>(conn)
+    .await?;
     diesel::sql_query(
         "INSERT INTO event_receipts_notification_cursors (user_id, room_id, sn) \
-         VALUES ($1, $2, nextval('occur_sn_seq')) \
+         VALUES ($1, $2, $3) \
          ON CONFLICT (user_id, room_id) DO UPDATE \
          SET sn = GREATEST(event_receipts_notification_cursors.sn, EXCLUDED.sn)",
     )
     .bind::<diesel::sql_types::Text, _>(user_id.as_str())
     .bind::<diesel::sql_types::Text, _>(room_id.as_str())
+    .bind::<diesel::sql_types::BigInt, _>(sn)
     .execute(conn)
     .await?;
-    Ok(())
+    Ok(sn)
 }
 
 /// Returns an iterator over the most recent read_receipts in a room that happened after the event

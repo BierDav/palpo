@@ -5,6 +5,10 @@ permissions:
 
 on:
   workflow_call:
+    inputs:
+      revision:
+        type: string
+        required: false
   pull_request:
     types: [opened, synchronize, reopened]
     paths:
@@ -29,8 +33,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Publication ref guard regressions
-        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/scripts -p 'test_check_publish_ref.py'
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+      - name: Container publication regressions
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/scripts
       - name: Typos check with custom config file
         uses: crate-ci/typos@v1.53.0
 
@@ -39,6 +45,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.revision || github.sha }}
       - name: Validate advisory exception policy
         run: |
           python3 -m unittest discover -s tests -p 'dependency_policy_test.py'
@@ -56,6 +64,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.revision || github.sha }}
       # rustfmt.toml enables unstable options (unstable_features = true),
       # which only nightly rustfmt honors.
       - uses: dtolnay/rust-toolchain@master
@@ -71,7 +81,7 @@ jobs:
           components: clippy
 
       - name: Install dependencies
-        run: "sudo apt update && sudo apt install -y --no-install-recommends libclang-dev libpq-dev cmake"
+        run: "sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-dev libpq-dev cmake"
 
       - name: Check formatting
         run: cargo +nightly fmt --all -- --check
@@ -84,12 +94,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.revision || github.sha }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
 
       - name: Install dependencies
-        run: "sudo apt update && sudo apt install -y --no-install-recommends libclang-dev libpq-dev cmake"
+        run: "sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-dev libpq-dev cmake"
 
       - name: Check release build
         run: cargo check --all --bins --examples --tests --release
@@ -109,13 +121,15 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.revision || github.sha }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ matrix.version }}
           components: rustfmt, clippy
 
       - name: Install dependencies
-        run: "sudo apt update && sudo apt install -y --no-install-recommends libclang-dev libpq-dev cmake postgresql postgresql-contrib"
+        run: "sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-dev libpq-dev cmake postgresql postgresql-contrib"
 
       - name: Check build
         run: cargo check --all --bins --examples --tests
@@ -199,10 +213,9 @@ jobs:
           # Configuration and pools are process-global. Give each exact case
           # its own process and empty database in both supported feature modes.
           cases=(
-            routing::client::user::room_preferences_tests::http_room_tags_use_standard_routes_bodies_and_sync_echoes
+            routing::client::user::tag::tests::http_room_tags_use_user_routes_flat_body_and_auth
             routing::client::user::room_preferences_tests::http_reading_old_events_clears_counts_without_new_timeline_events
-            sync_v3::invite_join_tests::http_classic_invite_join_at_returned_timeline_boundary
-            sync_v3::invite_join_tests::http_sliding_invite_join_and_required_state_without_timeline
+            sync_v3::joined_room_failure_tests::http_classic_invite_join_at_returned_timeline_boundary
             sync_v3::resource_review_tests::review_sync_batches_frames_and_skips_empty_event_sections
             media::preview::delegation::tests::review_appservice_previews_opt_in_policy_and_failures
             media::preview::delegation::tests::review_appservice_previews_disabled_uses_local_cache
@@ -227,11 +240,10 @@ jobs:
             sync_v3::resource_review_tests::review_sync_notification_queries_follow_emitted_fields
             sync_v3::resource_review_tests::review_filtered_sync_skips_inert_rooms_without_losing_sticky_or_read_updates
             sync_v3::activity_review_tests::review_incremental_sync_skips_quiet_rooms_and_delivers_independent_updates
-            sync_v3::thread_notification_tests::review_thread_notification_filter_skips_unchanged_rooms_and_delivers_thread_counts
-            sync_v3::thread_notification_tests::review_lateral_frame_capture_matches_distinct_on_publication_frames
             concurrency_review_tests::review_purge_preserves_tips_and_resumes_committed_batches
             concurrency_review_tests::review_receipt_latest_projection_retains_log_and_threads
             watcher::review_tests::review_watch_receipts_presence_and_pre_response_baseline
+            watcher::shutdown_and_index_review_tests::review_sql_spy_tracks_replacement_connections
             watcher::shutdown_and_index_review_tests::review_sync_timeout_rotate_sn_indexes_and_incremental_state_diff
             watcher::listen_notify_review_tests::review_listen_notify_wakeup_state_batching_and_sharded_caches
             routing::admin::contract_tests::review_admin_operations_report_committed_results_and_failures
@@ -297,6 +309,7 @@ jobs:
             routing::client::oidc::redirect_tests::http_oidc_redirect_requires_trusted_client
             routing::client::media::thumbnail_response_tests::http_remote_thumbnail_strips_untrusted_response_headers
             sync_v5::resource_review_tests::review_sync_http_bounds_and_required_state_batch_delivery
+            sync_v5::quiet_rooms_tests::review_sliding_sync_batches_idle_room_memberships
             sync_v5::cache_coalesce_review_tests::review_policy_unlock_device_list_frame_cache_and_sync_v5_single_save
             sync_v5::resource_review_tests::review_sync_orphans_expire_without_persisted_rows_and_cache_is_bounded
             sync_v5::resource_review_tests::review_required_state_cas_rebases_and_failed_writes_do_not_ack_delivery

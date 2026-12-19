@@ -236,8 +236,13 @@
 # Returns known active local profiles only, without federation lookups.
 # enable_batch_profile_queries = false
 
-# Enables registration. If set to false, no users can register on this
-# server.
+# Set to "closed" to block local self-registration including registration
+# tokens, guests and new OIDC identities. "open" retains channel restrictions.
+# Omit this key to keep legacy behavior. Delegated signups are controlled by
+# the identity service.
+# registration_mode = "closed"
+
+# Allows ordinary local registration. Token registration is independent.
 #
 # If set to true without a token configured, users can register with no
 # form of 2nd-step only if you set the following option to true:
@@ -268,6 +273,15 @@
 # Controls whether encrypted rooms and events are allowed.
 #
 # allow_encryption =
+
+# Opt in to invite-only creation with no guest access or public history.
+# New chat rooms start with Megolm. Spaces do not get automatic encryption.
+# Requires allow_encryption. Existing rooms and later state changes are unchanged.
+# Padmin can override this default without a restart. Administrator clients
+# GET /_palpo/admin/v1/room-creation-policy and PUT the observed revision
+# with mode "private", "standard" or "inherit". Stale revisions return 409.
+# "inherit" clears the persistent override and uses the loaded setting.
+# private_room_creation = false
 
 # Allow standard users to create rooms. Appservices and admins are always
 # allowed to create rooms
