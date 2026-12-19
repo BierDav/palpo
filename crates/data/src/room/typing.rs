@@ -21,11 +21,6 @@ async fn lock_typing_stream(conn: &mut AsyncPgConnection) -> DataResult<()> {
     Ok(())
 }
 
-/// [`lock_typing_stream_shared`] for [`crate::stream_lock::locked_stream_sn`].
-pub fn typing_stream_shared_lock() -> crate::stream_lock::StreamLock {
-    crate::stream_lock::StreamLock::Shared(TYPING_STREAM_LOCK)
-}
-
 /// Hold with the other stream locks while capturing a sync cursor.
 /// Lock order: presence -> typing -> live/sticky or profile -> inbox -> keys.
 pub async fn lock_typing_stream_shared(conn: &mut AsyncPgConnection) -> DataResult<()> {
@@ -42,7 +37,7 @@ pub async fn upsert_typing(
     user_id: &UserId,
     timeout_at: i64,
 ) -> DataResult<Seqnum> {
-    let sn = crate::connect()
+    crate::connect()
         .transaction::<_, crate::DataError, _>(async |conn| {
             lock_typing_stream(conn).await?;
             diesel::insert_into(room_typings::table)
@@ -65,9 +60,7 @@ pub async fn upsert_typing(
                 .await
                 .map_err(Into::into)
         })
-        .await?;
-    crate::sync_watch::notify();
-    Ok(sn)
+        .await
 }
 
 /// A row whose stop has been published stores `timeout_at` as the negated
@@ -101,9 +94,7 @@ pub async fn stop_typing(room_id: &RoomId, user_id: &UserId, now_ms: i64) -> Dat
             .await?;
             Ok(())
         })
-        .await?;
-    crate::sync_watch::notify();
-    Ok(())
+        .await
 }
 
 /// How long an expired or stopped typing row is kept. Deleting it at once

@@ -30,6 +30,11 @@ pub fn authed_router() -> Router {
                         .put(account::set_global_data),
                 )
                 .push(
+                    Router::with_path("rooms/{room_id}/account_data/{event_type}")
+                        .get(account::get_room_data)
+                        .put(account::set_room_data),
+                )
+                .push(
                     Router::with_path("rooms/{room_id}/tags")
                         .get(tag::list_tags)
                         .push(
@@ -37,11 +42,6 @@ pub fn authed_router() -> Router {
                                 .put(tag::upsert_tag)
                                 .delete(tag::delete_tag),
                         ),
-                )
-                .push(
-                    Router::with_path("rooms/{room_id}/account_data/{event_type}")
-                        .get(account::get_room_data)
-                        .put(account::set_room_data),
                 ),
         )
 }

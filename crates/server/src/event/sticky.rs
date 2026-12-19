@@ -75,34 +75,31 @@ async fn lock_sticky_stream(conn: &mut AsyncPgConnection) -> horme::Result<()> {
 /// back.
 ///
 /// These streams allocate from `occur_sn_seq`. Taking their advisory locks in one
-/// transaction is essential: two separate snapshots could let the second one observe a
+/// statement is essential: two separate snapshots could let the second one observe a
 /// sequence number allocated by an uncommitted writer that started after the first lock
 /// was released, causing the returned sync token to skip that event permanently.
 pub async fn curr_sn_after_sync_writes(
     user_id: &UserId,
     device_id: &DeviceId,
 ) -> AppResult<Seqnum> {
-    use crate::data::stream_lock::{StreamLock, locked_stream_sn};
-
     // Lock order: presence, typing, profiles, live/sticky, inbox, keys,
     // account data, receipts. Receipt writers acquire summary locks before
     // their publication lock, and no stream locks after it. Taking the
     // receipt snapshot last avoids blocking unrelated inbox snapshots.
     // Key publishers use a shared stream lock; the short exclusive
     // key snapshot waits for every in-flight key allocation.
-    let mut locks = vec![
-        crate::data::user::presence_stream_shared_lock(),
-        crate::data::room::typing::typing_stream_shared_lock(),
-        crate::data::user::profile_stream_shared_lock(),
-        StreamLock::Shared(STICKY_STREAM_LOCK_ID),
+    let locks = [
+        crate::data::stream_lock::presence_shared(),
+        crate::data::stream_lock::typing_shared(),
+        crate::data::stream_lock::profile_shared(),
+        crate::data::stream_lock::StreamLock::SharedKey(STICKY_STREAM_LOCK_ID),
+        crate::data::stream_lock::inbox_batch_shared(),
+        crate::data::stream_lock::inbox_exclusive(user_id, device_id),
+        crate::data::stream_lock::key_change_snapshot(),
+        crate::data::stream_lock::account_data_snapshot(user_id),
+        crate::data::stream_lock::receipt_snapshot(),
     ];
-    locks.extend(crate::data::user::device::inbox_stream_locks(
-        user_id, device_id,
-    ));
-    locks.push(crate::data::user::key::key_change_snapshot_lock());
-    locks.push(crate::data::user::account_data_snapshot_lock(user_id));
-    locks.push(crate::data::room::receipt::receipt_snapshot_lock());
-    Ok(locked_stream_sn(&locks).await?)
+    Ok(crate::data::stream_lock::locked_stream_sn(&locks).await?)
 }
 
 /// A sticky event that is still within its sticky window.

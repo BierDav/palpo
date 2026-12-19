@@ -46,6 +46,7 @@ mod profiles;
 mod quiet_rooms_tests;
 #[cfg(test)]
 mod resource_review_tests;
+mod state_batch;
 #[cfg(feature = "unstable-msc4480")]
 mod sticky;
 #[cfg(test)]
@@ -64,7 +65,7 @@ async fn compute_active_rooms<'a>(
     all_joined_rooms: &[&'a RoomId],
     all_rooms: &[&'a RoomId],
     dm_rooms: &HashSet<OwnedRoomId>,
-) -> Vec<&'a RoomId> {
+) -> AppResult<Vec<&'a RoomId>> {
     let mut active_rooms: Vec<&'a RoomId> = match list.filters.as_ref().and_then(|f| f.is_invite) {
         Some(true) => all_invited_rooms.to_vec(),
         Some(false) => all_joined_rooms.to_vec(),
@@ -98,16 +99,11 @@ async fn compute_active_rooms<'a>(
 
     // Apply is_encrypted filter
     if let Some(want_encrypted) = list.filters.as_ref().and_then(|f| f.is_encrypted) {
-        let mut retained: Vec<&'a RoomId> = Vec::with_capacity(active_rooms.len());
-        for r in active_rooms {
-            if room::is_encrypted(r).await == want_encrypted {
-                retained.push(r);
-            }
-        }
-        active_rooms = retained;
+        let encrypted = state_batch::encrypted_rooms(&active_rooms).await?;
+        active_rooms.retain(|room| encrypted.contains(*room) == want_encrypted);
     }
 
-    active_rooms
+    Ok(active_rooms)
 }
 
 /// The idle path can fall through to process_lists. Share one lazy snapshot
@@ -123,7 +119,11 @@ struct ListActivity<'a> {
 }
 
 impl<'a> ListActivity<'a> {
-    async fn candidates(&self, list: &ReqList, dm_rooms: &HashSet<OwnedRoomId>) -> Vec<&'a RoomId> {
+    async fn candidates(
+        &self,
+        list: &ReqList,
+        dm_rooms: &HashSet<OwnedRoomId>,
+    ) -> AppResult<Vec<&'a RoomId>> {
         compute_active_rooms(list, self.invited, self.joined, self.all, dm_rooms).await
     }
 
@@ -1283,12 +1283,9 @@ async fn sync_events_at_position(
         crate::membership::invited_rooms_for_sync(sender_id, 0, device_id, curr_sn).await?;
     let next_batch = curr_sn + 1;
     let to_device = collect_to_device(
-        SyncInfo {
-            sender_id,
-            device_id,
-            since_sn,
-            req_body,
-        },
+        sender_id,
+        device_id,
+        &req_body.extensions.to_device,
         next_batch,
     )
     .await?;
@@ -1334,10 +1331,21 @@ async fn sync_events_at_position(
         snapshot: Default::default(),
     };
 
+    let previous_list_windows = load_or_create_connection(
+        &sender_id.to_owned(),
+        &device_id.to_owned(),
+        &req_body.conn_id,
+    )
+    .await
+    .lock()
+    .unwrap()
+    .list_windows
+    .clone();
+
     // Fast path: client's pos is ahead of curr_sn (the typical idle case where
     // a client immediately re-polls with the pos we just handed it). There are
-    // no new events to deliver, but new list positions or selected room data
-    // may still need delivery. Otherwise emit each requested list's count
+    // no new events to deliver, but selected invitations or profiles may still
+    // need their first delivery. Otherwise emit each requested list's count
     // so sliding-sync clients (matrix-rust-sdk in particular) can compute
     // `fully_loaded` and stop tight-polling. Omitting `count` here makes the
     // SDK skip `update_request_generator_state`, which keeps `fully_loaded`
@@ -1345,13 +1353,6 @@ async fn sync_events_at_position(
     // request flood.
     if since_sn > curr_sn {
         let mut res = SyncEventsResBody::new(next_batch.to_string());
-        let entry = load_or_create_connection(
-            &sender_id.to_owned(),
-            &device_id.to_owned(),
-            &req_body.conn_id,
-        )
-        .await;
-        let previous_list_windows = entry.lock().unwrap().list_windows.clone();
         let mut lists_owe_update = false;
         #[cfg(feature = "unstable-msc4262")]
         let profiles_enabled = req_body.extensions.profiles.enabled.unwrap_or(false);
@@ -1368,37 +1369,46 @@ async fn sync_events_at_position(
         #[cfg(feature = "unstable-msc4262")]
         let mut room_subset = BTreeSet::new();
         for (list_id, list) in &req_body.lists {
-            let mut sorted_rooms = activity.candidates(list, &dm_rooms).await;
-            let count = sorted_rooms.len();
-            activity.sort(&mut sorted_rooms).await?;
+            let mut active_rooms = activity.candidates(list, &dm_rooms).await?;
+            activity.sort(&mut active_rooms).await?;
+            let mut selected = BTreeSet::new();
             let mut window = ListWindow::new();
-            for range in list_ranges(list) {
-                let start = range.0.min(count);
-                let end = range.1.saturating_add(1).min(count);
-                if start >= end {
-                    continue;
-                }
-                window.extend(
-                    (start..end).zip(
-                        sorted_rooms[start..end]
+            let ranges = if list.ranges.is_empty() {
+                vec![(0, 50)]
+            } else {
+                list.ranges.clone()
+            };
+            for (start, inclusive_end) in ranges {
+                let start = start.min(active_rooms.len());
+                let end = inclusive_end.saturating_add(1).min(active_rooms.len());
+                if start < end {
+                    window.extend(
+                        (start..end).zip(
+                            active_rooms[start..end]
+                                .iter()
+                                .map(|room_id| (*room_id).to_owned()),
+                        ),
+                    );
+                    selected.extend(
+                        active_rooms[start..end]
                             .iter()
                             .map(|room_id| (*room_id).to_owned()),
-                    ),
-                );
+                    );
+                }
             }
             lists_owe_update |= previous_list_windows.get(list_id) != Some(&window);
-            invites_owe_delivery |= window
-                .values()
+            invites_owe_delivery |= selected
+                .iter()
                 .any(|room_id| invite_snapshot.has_pending_delivery(room_id));
             #[cfg(feature = "unstable-msc4262")]
             if profiles_enabled {
-                room_subset.extend(window.values().cloned());
-                listed_rooms.insert(list_id.clone(), window.into_values().collect());
+                room_subset.extend(selected.iter().cloned());
+                listed_rooms.insert(list_id.clone(), selected);
             }
             res.lists.insert(
                 list_id.clone(),
                 sync_events::v5::SyncList {
-                    count,
+                    count: active_rooms.len(),
                     ops: Vec::new(),
                 },
             );
@@ -1428,6 +1438,12 @@ async fn sync_events_at_position(
         #[cfg(not(feature = "unstable-msc4262"))]
         let profiles_owe_snapshot = false;
 
+        let entry = load_or_create_connection(
+            &sender_id.to_owned(),
+            &device_id.to_owned(),
+            &req_body.conn_id,
+        )
+        .await;
         let required_state_owed = {
             let cached = entry.lock().unwrap();
             cached.required_state_refresh || !cached.pending_required_state.is_empty()
@@ -1484,6 +1500,24 @@ async fn sync_events_at_position(
         &mut res_body,
     )
     .await?;
+
+    // known_rooms is updated when sending a response. Only the returned pos
+    // confirms delivery, so replay snapshots for rooms outside the last
+    // acknowledged window even when the previous attempt already selected them.
+    for (list_id, selected) in &listed_rooms {
+        let acknowledged: BTreeSet<_> = previous_list_windows
+            .get(list_id)
+            .into_iter()
+            .flat_map(|window| window.values())
+            .collect();
+        for room_id in selected {
+            if !acknowledged.contains(room_id)
+                && let Some(room) = todo_rooms.get_mut(room_id)
+            {
+                room.room_since_sn = 0;
+            }
+        }
+    }
 
     let known_subscription_rooms =
         fetch_subscriptions(sync_info, &all_invited_rooms, &mut todo_rooms, known_rooms).await?;
@@ -1813,14 +1847,6 @@ async fn record_returned_invites(
     snapshot.record_returned(&returned).await
 }
 
-fn list_ranges(list: &ReqList) -> &[(usize, usize)] {
-    if list.ranges.is_empty() {
-        &[(0, 50)]
-    } else {
-        &list.ranges
-    }
-}
-
 async fn process_lists(
     SyncInfo {
         since_sn, req_body, ..
@@ -1836,13 +1862,18 @@ async fn process_lists(
     // room that has just entered a list.
     let mut selected: BTreeMap<String, BTreeSet<OwnedRoomId>> = BTreeMap::new();
     for (list_id, list) in &req_body.lists {
-        let mut sorted_rooms = activity.candidates(list, dm_rooms).await;
+        let mut sorted_rooms = activity.candidates(list, dm_rooms).await?;
         activity.sort(&mut sorted_rooms).await?;
         let count = sorted_rooms.len();
 
         let mut new_known_rooms: BTreeSet<OwnedRoomId> = BTreeSet::new();
         let mut ops = Vec::new();
-        for range in list_ranges(list) {
+        let mut ranges = list.ranges.clone();
+        if ranges.is_empty() {
+            ranges.push((0, 50));
+        }
+
+        for range in &ranges {
             // Ranges are inclusive [start, end] per MSC4186
             let start = range.0.min(count);
             let end = range.1.saturating_add(1).min(count); // convert to exclusive
@@ -1964,6 +1995,27 @@ async fn fetch_subscriptions(
     Ok(known_subscription_rooms)
 }
 
+// A field absent from this sync can be created on another worker before
+// the next request. Never let a cached miss outlive the response.
+async fn required_field_id(
+    misses: &mut HashSet<(StateEventType, String)>,
+    ty: &StateEventType,
+    key: &str,
+) -> AppResult<Option<i64>> {
+    let field = (ty.clone(), key.to_owned());
+    if misses.contains(&field) {
+        return Ok(None);
+    }
+    match state::get_field_id(ty, key).await {
+        Ok(id) => Ok(Some(id)),
+        Err(error) if error.is_not_found() => {
+            misses.insert(field);
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process_rooms(
     SyncInfo {
@@ -1996,44 +2048,125 @@ async fn process_rooms(
         &req_body.conn_id,
     )
     .await;
-    // A pending refresh of the sent-state record does not make every room unquiet. Whatever
-    // asks for a room's state again drops that room's acknowledged state when the request is
-    // merged -- a new or changed subscription, an unsubscription, a list asking for other
-    // state -- so such a room is never a candidate below. Opening a room adds a subscription;
-    // were that to examine every room again, the client would wait seconds for its next
-    // message. Only a request which another request has since reconfigured is not trusted.
-    let (acknowledged, required_state_stable) = {
-        let cached = entry.lock().unwrap();
-        (
-            cached.required_state_by_room.clone(),
-            cached.required_state.is_empty()
-                && cached.required_state_config == required_state_request_config(req_body),
-        )
-    };
+    let acknowledged = entry.lock().unwrap().required_state_by_room.clone();
     let mut requested_state = RequiredStateMap::new();
     let mut sent_state = RequiredStateMap::new();
+    let mut field_misses = HashSet::new();
     let receipts_enabled = req_body.extensions.receipts.enabled.unwrap_or(false);
+    let account_data_enabled = req_body.extensions.account_data.enabled == Some(true);
 
-    // A room the connection already holds, with its required state acknowledged under the
-    // same configuration, has nothing to send unless something below changed in its window.
-    // Ruling that out takes dozens of queries per room, so for a client that lists every
-    // room it took seconds per request; one statement decides it for all of them.
-    let quiet = if required_state_stable {
-        let candidates: Vec<_> = todo_rooms
-            .iter()
-            .filter(|(room_id, todo)| {
-                todo.room_since_sn != 0
-                    && acknowledged.contains_key(*room_id)
-                    && known_rooms
-                        .values()
-                        .any(|rooms| rooms.contains_key(*room_id))
-            })
-            .map(|(room_id, todo)| (room_id.as_str(), todo.room_since_sn))
-            .collect();
-        quiet_joined_rooms(sender_id, &candidates, next_batch).await?
-    } else {
-        HashSet::new()
-    };
+    // Pre-batch cheap per-room facts in O(1) queries per list so idle rooms skip
+    // per-room frame, timeline, timeline_gaps, account-data, and receipt queries.
+    let all_todo_ids: Vec<&RoomId> = todo_rooms.keys().map(AsRef::as_ref).collect();
+    let mut room_frames: std::collections::HashMap<OwnedRoomId, i64> =
+        std::collections::HashMap::with_capacity(all_todo_ids.len());
+    for chunk in all_todo_ids.chunks(512) {
+        let rows = rooms::table
+            .filter(rooms::id.eq_any(chunk))
+            .filter(rooms::state_frame_id.is_not_null())
+            .select((rooms::id, rooms::state_frame_id))
+            .load::<(OwnedRoomId, Option<i64>)>(&mut data::db())
+            .await?;
+        for (id, frame) in rows {
+            if let Some(frame) = frame {
+                room_frames.insert(id, frame);
+            }
+        }
+    }
+
+    let mut incremental_ids = Vec::new();
+    let mut min_incremental_since: Option<Seqnum> = None;
+    for (room_id, todo) in todo_rooms {
+        let is_new = !known_rooms
+            .values()
+            .any(|known| known.contains_key(room_id));
+        if !is_new && todo.room_since_sn > 0 && todo.room_since_sn < next_batch {
+            incremental_ids.push(room_id.clone());
+            min_incremental_since = Some(match min_incremental_since {
+                Some(cur) => cur.min(todo.room_since_sn),
+                None => todo.room_since_sn,
+            });
+        }
+    }
+
+    let mut timeline_max_pub: std::collections::HashMap<OwnedRoomId, Seqnum> =
+        std::collections::HashMap::new();
+    let mut timeline_gap_rooms: HashSet<OwnedRoomId> = HashSet::new();
+    let mut account_data_changed_rooms: HashSet<OwnedRoomId> = HashSet::new();
+    let mut receipt_changed_rooms: HashSet<OwnedRoomId> = HashSet::new();
+    let notification_cursors =
+        room::user::last_read_notifications(sender_id, &incremental_ids).await?;
+    if let Some(min_since) = min_incremental_since {
+        #[derive(diesel::QueryableByName)]
+        struct RoomMaxSn {
+            #[diesel(sql_type = diesel::sql_types::Text)]
+            room_id: OwnedRoomId,
+            #[diesel(sql_type = diesel::sql_types::BigInt)]
+            max_sn: Seqnum,
+        }
+        for chunk in incremental_ids.chunks(512) {
+            let chunk_strs: Vec<&str> = chunk.iter().map(|id| id.as_str()).collect();
+            let chunk_ids: Vec<&RoomId> = chunk.iter().map(AsRef::as_ref).collect();
+            let pub_rows = diesel::sql_query(
+                "SELECT room_id, MAX(live_published_sn) AS max_sn \
+                 FROM event_points \
+                 WHERE room_id = ANY($1) \
+                   AND live_published_sn >= $2 \
+                   AND live_published_sn < $3 \
+                 GROUP BY room_id",
+            )
+            .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(&chunk_strs)
+            .bind::<diesel::sql_types::BigInt, _>(min_since)
+            .bind::<diesel::sql_types::BigInt, _>(next_batch)
+            .load::<RoomMaxSn>(&mut data::db())
+            .await?;
+            for row in pub_rows {
+                timeline_max_pub.insert(row.room_id, row.max_sn);
+            }
+
+            let gap_rows = timeline_gaps::table
+                .filter(timeline_gaps::room_id.eq_any(&chunk_ids))
+                .filter(timeline_gaps::event_sn.ge(min_since))
+                .filter(timeline_gaps::event_sn.lt(next_batch))
+                .select(timeline_gaps::room_id)
+                .distinct()
+                .load::<OwnedRoomId>(&mut data::db())
+                .await?;
+            timeline_gap_rooms.extend(gap_rows);
+
+            if account_data_enabled {
+                let ad_rows = user_datas::table
+                    .filter(user_datas::user_id.eq(sender_id))
+                    .filter(user_datas::room_id.eq_any(&chunk_ids))
+                    .filter(user_datas::occur_sn.ge(min_since))
+                    .filter(user_datas::occur_sn.le(next_batch.saturating_sub(1)))
+                    .select(user_datas::room_id)
+                    .distinct()
+                    .load::<Option<OwnedRoomId>>(&mut data::db())
+                    .await?;
+                account_data_changed_rooms.extend(ad_rows.into_iter().flatten());
+            }
+
+            if receipts_enabled {
+                let rcpt_rows = event_receipts::table
+                    .filter(event_receipts::room_id.eq_any(&chunk_ids))
+                    .filter(event_receipts::sn.ge(min_since))
+                    .filter(event_receipts::sn.lt(next_batch))
+                    .filter(
+                        event_receipts::ty
+                            .ne(ReceiptType::ReadPrivate.to_string())
+                            .or(event_receipts::user_id.eq(sender_id)),
+                    )
+                    .select(event_receipts::room_id)
+                    .distinct()
+                    .load::<OwnedRoomId>(&mut data::db())
+                    .await?;
+                receipt_changed_rooms.extend(rcpt_rows);
+            }
+        }
+    }
+
+    let mut memberships = room::user::current_memberships(sender_id, &all_todo_ids).await?;
 
     for (
         room_id,
@@ -2045,13 +2178,6 @@ async fn process_rooms(
         },
     ) in todo_rooms
     {
-        if quiet.contains(room_id) {
-            // Its state is unchanged, so what the client acknowledged is still what it holds.
-            if let Some(state) = acknowledged.get(room_id) {
-                requested_state.insert(room_id.clone(), state.clone());
-            }
-            continue;
-        }
         // What a user is sent of a room follows from their membership as it is now, whether a
         // list or a subscription named the room. The invitations were read when this request
         // began, and the user may have joined or declined since. Such a room must not go out
@@ -2061,7 +2187,7 @@ async fn process_rooms(
             membership,
             event_sn: membership_sn,
             stripped_state,
-        }) = room::user::current_membership(sender_id, room_id).await?
+        }) = memberships.remove(room_id)
         else {
             // The user has no part in the room.
             continue;
@@ -2128,6 +2254,13 @@ async fn process_rooms(
                 .insert(key, membership_sn);
         }
 
+        let can_use_incremental_batches = !is_initial && *room_since_sn < next_batch && is_member;
+        let has_timeline_activity = !can_use_incremental_batches
+            || timeline_max_pub
+                .get(room_id)
+                .is_some_and(|&sn| sn >= *room_since_sn)
+            || timeline_gap_rooms.contains(room_id);
+
         let timeline = if invite_state.is_some() {
             TimelineData {
                 events: Default::default(),
@@ -2138,15 +2271,16 @@ async fn process_rooms(
         } else if is_initial {
             // Initial sync: use topological ordering for best DAG representation,
             // strictly bounded to events published before `next_batch`.
-            crate::sync_v3::load_timeline(
+            crate::sync_v3::load_timeline_with_ignored(
                 sender_id,
                 room_id,
                 None,
                 Some(BatchToken::new_live(next_batch)),
                 Some(&RoomEventFilter::with_limit(*timeline_limit)),
+                Some(ignored_users),
             )
             .await?
-        } else if *room_since_sn >= next_batch {
+        } else if *room_since_sn >= next_batch || !has_timeline_activity {
             TimelineData {
                 events: Default::default(),
                 limited: false,
@@ -2156,17 +2290,20 @@ async fn process_rooms(
         } else {
             // Incremental sync: use stream ordering to catch late-arriving events
             // strictly within `[room_since_sn, next_batch)`.
-            crate::sync_v3::load_timeline(
+            crate::sync_v3::load_timeline_with_ignored(
                 sender_id,
                 room_id,
                 Some(BatchToken::new_live(*room_since_sn)),
                 Some(BatchToken::new_live(next_batch)),
                 Some(&RoomEventFilter::with_limit(*timeline_limit)),
+                Some(ignored_users),
             )
             .await?
         };
 
-        if req_body.extensions.account_data.enabled == Some(true) {
+        if account_data_enabled
+            && (!can_use_incremental_batches || account_data_changed_rooms.contains(room_id))
+        {
             let room_account_data = data::user::data_changes(
                 Some(room_id),
                 sender_id,
@@ -2187,12 +2324,15 @@ async fn process_rooms(
         }
 
         // Who has read what is for the members of a room.
-        let receipt_size = if receipts_enabled && is_member {
+        let receipt_size = if receipts_enabled
+            && is_member
+            && (!can_use_incremental_batches || receipt_changed_rooms.contains(room_id))
+        {
             let receipts =
                 read_receipts_until(room_id, *room_since_sn, next_batch, Some(sender_id))
                     .await?
                     .into_iter()
-                    .filter_map(|(read_user, content)| {
+                    .filter_map(|(_, read_user, content)| {
                         if !ignored_users.contains(&read_user) {
                             Some(content)
                         } else {
@@ -2240,12 +2380,11 @@ async fn process_rooms(
             }
         }
 
-        let mut candidates = BTreeMap::new();
-        let mut full_state = None;
+        let mut candidates: BTreeMap<(String, String), state::CompressedEvent> = BTreeMap::new();
         let mut lazy_senders_collected = false;
         // An invited or knocking user is sent the stripped state only, not the room's state.
         let own_membership = (StateEventType::RoomMember, "$ME".to_owned());
-        let required_state: Vec<_> = if is_member {
+        let required_state_specs: Vec<_> = if is_member {
             required_state.iter().collect()
         } else if has_left
             && required_state.iter().any(|(event_type, key)| {
@@ -2258,118 +2397,172 @@ async fn process_rooms(
         } else {
             Vec::new()
         };
-        for (event_type, key) in required_state {
-            let pdus: Vec<_> = match key.as_str() {
-                "$LAZY" if *event_type == StateEventType::RoomMember => {
-                    if lazy_senders_collected {
-                        continue;
-                    }
-                    lazy_senders_collected = true;
-                    // The users the timeline names: its senders, and the targets of its
-                    // membership events. An invite, kick or ban by another user changes the
-                    // target's membership, which reaches the client only as state.
-                    let mut users = BTreeSet::new();
-                    for pdu in timeline.events.values() {
-                        users.insert(pdu.sender.clone());
-                        if pdu.event_ty == TimelineEventType::RoomMember
-                            && let Some(Ok(target)) = pdu.state_key.as_deref().map(UserId::parse)
-                        {
-                            users.insert(target);
+        if !required_state_specs.is_empty()
+            && let Some(frame) = room_frames.get(room_id).copied()
+        {
+            let layers = state::load_frame_info_arc(frame).await?;
+            let full_state_compressed = std::sync::Arc::clone(
+                &layers.last().expect("there is always one layer").full_state,
+            );
+            let mut full_state_fields = None;
+            for (event_type, key) in required_state_specs {
+                match key.as_str() {
+                    "$LAZY" if *event_type == StateEventType::RoomMember => {
+                        if lazy_senders_collected {
+                            continue;
                         }
-                    }
-                    #[cfg(feature = "unstable-msc4480")]
-                    let users = {
-                        let mut all = users;
-                        if let Some(senders_in_sticky) = sticky_offer.senders.get(room_id) {
-                            all.extend(senders_in_sticky.iter().cloned());
+                        lazy_senders_collected = true;
+                        // The users the timeline names: its senders, and the targets of its
+                        // membership events. An invite, kick or ban by another user changes the
+                        // target's membership, which reaches the client only as state.
+                        let mut users = BTreeSet::new();
+                        for pdu in timeline.events.values() {
+                            users.insert(pdu.sender.clone());
+                            if pdu.event_ty == TimelineEventType::RoomMember
+                                && let Some(Ok(target)) =
+                                    pdu.state_key.as_deref().map(UserId::parse)
+                            {
+                                users.insert(target);
+                            }
                         }
-                        all
-                    };
-                    let mut members = Vec::new();
-                    for user in users
-                        .into_iter()
-                        .take(if cfg!(feature = "unstable-msc4480") {
+                        #[cfg(feature = "unstable-msc4480")]
+                        let users = {
+                            let mut all = users;
+                            if let Some(senders_in_sticky) = sticky_offer.senders.get(room_id) {
+                                all.extend(senders_in_sticky.iter().cloned());
+                            }
+                            all
+                        };
+                        let limit = if cfg!(feature = "unstable-msc4480") {
                             200
                         } else {
                             100
-                        })
-                    {
-                        if let Ok(pdu) =
-                            room::get_state(room_id, event_type, user.as_str(), None).await
-                        {
-                            members.push(pdu);
+                        };
+                        let keys: Vec<_> = users
+                            .iter()
+                            .take(limit)
+                            .map(|u| u.as_str())
+                            .filter(|key| {
+                                !field_misses.contains(&(event_type.clone(), (*key).to_owned()))
+                            })
+                            .collect();
+                        let fields = state_batch::member_fields(&keys).await?;
+                        for key in keys {
+                            if let Some(&id) = fields.get(key) {
+                                if let Some(compressed) =
+                                    state::find_compressed_event(&full_state_compressed, id)
+                                {
+                                    candidates.insert(
+                                        (event_type.to_string(), key.to_owned()),
+                                        compressed,
+                                    );
+                                }
+                            } else {
+                                field_misses.insert((event_type.clone(), key.to_owned()));
+                            }
                         }
                     }
-                    members
-                }
-                "*" => {
-                    if full_state.is_none()
-                        && let Ok(frame) = room::get_frame_id(room_id, None).await
-                    {
-                        full_state = state::get_full_state(frame).await.ok();
+                    "*" => {
+                        if full_state_fields.is_none() {
+                            let field_ids: Vec<i64> = full_state_compressed
+                                .iter()
+                                .map(state::CompressedEvent::field_id)
+                                .collect();
+                            full_state_fields = Some(state::get_fields(&field_ids).await?);
+                        }
+                        if let Some(fields) = &full_state_fields {
+                            for compressed in full_state_compressed.iter() {
+                                if let Some(field) = fields.get(&compressed.field_id())
+                                    && field.event_ty == *event_type
+                                {
+                                    candidates.insert(
+                                        (field.event_ty.to_string(), field.state_key.clone()),
+                                        *compressed,
+                                    );
+                                }
+                            }
+                        }
                     }
-                    full_state
-                        .as_ref()
-                        .into_iter()
-                        .flat_map(|state| state.iter())
-                        .filter(|((ty, _), _)| ty == event_type)
-                        .map(|(_, pdu)| pdu.clone())
-                        .collect()
-                }
-                "$ME" => room::get_state(room_id, event_type, sender_id.as_str(), None)
-                    .await
-                    .into_iter()
-                    .collect(),
-                key => room::get_state(room_id, event_type, key, None)
-                    .await
-                    .into_iter()
-                    .collect(),
-            };
-            for pdu in pdus {
-                if let Some(state_key) = pdu.state_key.clone() {
-                    candidates.insert((pdu.event_ty.to_string(), state_key), pdu);
+                    "$ME" => {
+                        if let Some(field_id) =
+                            required_field_id(&mut field_misses, event_type, sender_id.as_str())
+                                .await?
+                            && let Some(compressed) =
+                                state::find_compressed_event(&full_state_compressed, field_id)
+                        {
+                            candidates.insert(
+                                (event_type.to_string(), sender_id.as_str().to_owned()),
+                                compressed,
+                            );
+                        }
+                    }
+                    key => {
+                        if let Some(field_id) =
+                            required_field_id(&mut field_misses, event_type, key).await?
+                            && let Some(compressed) =
+                                state::find_compressed_event(&full_state_compressed, field_id)
+                        {
+                            candidates.insert((event_type.to_string(), key.to_owned()), compressed);
+                        }
+                    }
                 }
             }
         }
-        let mut required_state = Vec::new();
-        for ((ty, key), pdu) in candidates {
+        // Compare event_sn against acknowledged state before loading any PDU from PostgreSQL.
+        let mut to_load = Vec::new();
+        for ((ty, key), compressed) in candidates {
+            let event_sn = compressed.event_sn();
             requested_state
                 .entry(room_id.clone())
                 .or_default()
                 .entry(ty.clone())
                 .or_default()
-                .insert(key.clone(), pdu.event_sn);
+                .insert(key.clone(), event_sn);
             if !is_new
                 && acknowledged
                     .get(room_id)
                     .and_then(|types| types.get(&ty))
                     .and_then(|keys| keys.get(&key))
-                    == Some(&pdu.event_sn)
+                    == Some(&event_sn)
             {
                 continue;
             }
-            sent_state
-                .entry(room_id.clone())
-                .or_default()
-                .entry(ty)
-                .or_default()
-                .insert(key, pdu.event_sn);
-            required_state.push(pdu.to_sync_state_event_for(sender_id, Some(device_id)));
+            to_load.push((ty, key, event_sn));
         }
-        // Required state can change without a returned timeline event (notably
-        // invite -> join with timeline_limit=0). Collect/deduplicate it before
-        // suppressing idle rooms. Roomless encryption connections still never
-        // enter this loop or expand any room state.
-        // A cursor at or past next_batch belongs to the next window, which reports it.
-        let read_counts_changed = !is_initial
-            && (*room_since_sn..next_batch)
-                .contains(&room::user::last_read_notification(sender_id, room_id).await?);
+        let mut required_state = Vec::new();
+        if !to_load.is_empty() {
+            let ids = crate::event::event_ids_by_sn(to_load.iter().map(|(_, _, sn)| *sn)).await?;
+            let event_ids: Vec<_> = ids.values().cloned().collect();
+            let loaded_pdus: std::collections::HashMap<_, _> = room::timeline::get_pdus(&event_ids)
+                .await?
+                .into_iter()
+                .map(|pdu| (pdu.event_id.clone(), pdu))
+                .collect();
+            for (ty, key, event_sn) in to_load {
+                let Some(pdu) = ids.get(&event_sn).and_then(|id| loaded_pdus.get(id)) else {
+                    continue;
+                };
+                sent_state
+                    .entry(room_id.clone())
+                    .or_default()
+                    .entry(ty)
+                    .or_default()
+                    .insert(key, event_sn);
+                required_state.push(pdu.to_sync_state_event_for(sender_id, Some(device_id)));
+            }
+        }
+        // Notification counts are part of the room response even when the receipts
+        // extension is disabled. A cursor at next_batch belongs to the next response.
+        let notification_counts_changed = is_member
+            && notification_cursors
+                .get(room_id)
+                .is_some_and(|sn| (*room_since_sn..next_batch).contains(sn));
         if !is_initial
             && timeline.events.is_empty()
-            && required_state.is_empty()
             && invite_state.is_none()
             && receipt_size == 0
-            && !read_counts_changed
+            && required_state.is_empty()
+            && !notification_counts_changed
         {
             continue;
         }
@@ -2386,22 +2579,7 @@ async fn process_rooms(
         // Heroes - only compute when requested or when room name isn't set
         let with_heroes = with_members && (*include_heroes || room_name.is_none());
         let (heroes, hero_name, heroes_avatar) = if with_heroes {
-            let mut heroes: Vec<sync_events::v5::SyncRoomHero> = Vec::new();
-            for user_id in room::get_members_limit(room_id, 6)
-                .await?
-                .into_iter()
-                .filter(|member| *member != sender_id)
-                .take(5)
-            {
-                if let Ok(member) = room::get_member(room_id, &user_id, None).await {
-                    heroes.push(sync_events::v5::SyncRoomHero {
-                        user_id,
-                        name: member.display_name,
-                        avatar: member.avatar_url,
-                    });
-                }
-            }
-
+            let heroes = state_batch::heroes(room_id, sender_id).await?;
             let name = match heroes.len().cmp(&(1_usize)) {
                 Ordering::Greater => {
                     let firsts = heroes[1..]
@@ -2496,83 +2674,12 @@ async fn process_rooms(
     }
     Ok((rooms, requested_state, sent_state))
 }
-/// The rooms among `rooms` (room ID and the connection's position in it) that the user
-/// is joined to and in which nothing a room entry reports changed in `[since, next_batch)`:
-/// no live event or sticky delivery, no room account data, no receipt and no move of the
-/// read-count cursor. These are the conditions `process_rooms` checks before it drops an
-/// idle known room, taken conservatively (any receipt counts, private or not).
-async fn quiet_joined_rooms(
-    user_id: &UserId,
-    rooms: &[(&str, Seqnum)],
-    next_batch: Seqnum,
-) -> AppResult<HashSet<OwnedRoomId>> {
-    use diesel::sql_types::{Array, BigInt, Text};
-
-    #[derive(QueryableByName)]
-    struct Quiet {
-        #[diesel(sql_type = Text)]
-        room_id: OwnedRoomId,
-    }
-
-    if rooms.is_empty() {
-        return Ok(HashSet::new());
-    }
-    let (room_ids, since): (Vec<_>, Vec<_>) = rooms.iter().copied().unzip();
-    // The cursor table is small, so a per-room probe would scan it once per room.
-    let rows = diesel::sql_query(
-        "WITH r AS (
-             SELECT * FROM unnest($1::text[], $2::bigint[]) AS r(room_id, since)
-         ), lo AS (
-             SELECT MIN(since) AS sn FROM r
-         ), receipts AS (
-             SELECT room_id, MAX(sn) AS sn FROM event_receipts
-             WHERE sn >= (SELECT sn FROM lo) AND sn < $3
-             GROUP BY room_id
-         ), account AS (
-             SELECT room_id, MAX(occur_sn) AS sn FROM user_datas
-             WHERE user_id = $4 AND room_id IS NOT NULL
-               AND occur_sn >= (SELECT sn FROM lo) AND occur_sn < $3
-             GROUP BY room_id
-         ), cursors AS (
-             SELECT room_id, sn FROM event_receipts_notification_cursors WHERE user_id = $4
-         )
-         SELECT r.room_id FROM r
-         LEFT JOIN receipts x ON x.room_id = r.room_id
-         LEFT JOIN account a ON a.room_id = r.room_id
-         LEFT JOIN cursors c ON c.room_id = r.room_id
-         WHERE (
-                 SELECT m.membership FROM room_users m
-                 WHERE m.user_id = $4 AND m.room_id = r.room_id
-                 ORDER BY m.id DESC LIMIT 1
-             ) = 'join'
-           AND COALESCE(x.sn, -1) < r.since
-           AND COALESCE(a.sn, -1) < r.since
-           AND (c.sn IS NULL OR c.sn < r.since OR c.sn >= $3)
-           AND NOT EXISTS (
-               SELECT 1 FROM event_points p
-               WHERE p.room_id = r.room_id
-                 AND p.live_published_sn >= r.since AND p.live_published_sn < $3
-           )
-           AND NOT EXISTS (
-               SELECT 1 FROM event_stickies s
-               WHERE s.room_id = r.room_id AND s.deliver_sn >= r.since AND s.deliver_sn < $3
-           )",
-    )
-    .bind::<Array<Text>, _>(&room_ids)
-    .bind::<Array<BigInt>, _>(&since)
-    .bind::<BigInt, _>(next_batch)
-    .bind::<Text, _>(user_id.as_str())
-    .load::<Quiet>(&mut data::db())
-    .await?;
-    Ok(rows.into_iter().map(|row| row.room_id).collect())
-}
-
-async fn read_receipts_until(
+pub(crate) async fn read_receipts_until(
     room_id: &RoomId,
     since_sn: Seqnum,
     until_sn: Seqnum,
     viewer: Option<&UserId>,
-) -> DataResult<Vec<(OwnedUserId, ReceiptEventContent)>> {
+) -> DataResult<Vec<(Seqnum, OwnedUserId, ReceiptEventContent)>> {
     if since_sn >= until_sn {
         return Ok(Vec::new());
     }
@@ -2609,7 +2716,7 @@ async fn read_receipts_until(
                 )]),
             )]),
         )]));
-        receipts.push((item.user_id, content));
+        receipts.push((item.sn, item.user_id, content));
     }
     Ok(receipts)
 }
@@ -2678,29 +2785,33 @@ async fn collect_e2ee(
     })
 }
 
+fn parse_to_device_since(since: Option<&str>, next_batch: Seqnum) -> AppResult<Option<Seqnum>> {
+    let Some(raw) = since else {
+        return Ok(None);
+    };
+    let parsed = raw
+        .parse::<Seqnum>()
+        .map_err(|_| crate::MatrixError::invalid_param("Invalid to_device since token"))?;
+    if parsed < 0 || parsed > next_batch {
+        return Err(crate::MatrixError::invalid_param("Invalid to_device since token").into());
+    }
+    Ok(Some(parsed))
+}
+
 async fn collect_to_device(
-    SyncInfo {
-        sender_id,
-        device_id,
-        req_body,
-        ..
-    }: SyncInfo<'_>,
+    sender_id: &UserId,
+    device_id: &DeviceId,
+    config: &sync_events::v5::ToDeviceConfig,
     next_batch: Seqnum,
 ) -> AppResult<Option<sync_events::v5::ToDevice>> {
-    if !req_body.extensions.to_device.enabled.unwrap_or(false) {
+    if !config.enabled.unwrap_or(false) {
         return Ok(None);
     }
 
-    // Only the extension's token acknowledges these messages. The global pos
-    // can advance independently, including when this extension was disabled.
-    if let Some(since) = &req_body.extensions.to_device.since {
-        let since = since
-            .parse::<Seqnum>()
-            .ok()
-            .filter(|sn| *sn >= 0 && *sn <= next_batch)
-            .ok_or_else(|| crate::MatrixError::invalid_param("invalid to-device since token"))?;
-        data::user::device::remove_to_device_events(sender_id, device_id, since.saturating_sub(1))
-            .await?;
+    if let Some(ack_sn) = parse_to_device_since(config.since.as_deref(), next_batch)?
+        && ack_sn > 0
+    {
+        data::user::device::remove_to_device_events(sender_id, device_id, ack_sn - 1).await?;
     }
 
     let events =
@@ -3374,195 +3485,362 @@ mod tests {
     use crate::core::identifiers::UserId;
     use crate::core::identifiers::{OwnedRoomId, RoomId};
 
-    #[tokio::test]
-    #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
-    async fn database_idle_sync_delivers_growing_room_list() {
-        use serde_json::json;
+    fn rid(s: &str) -> OwnedRoomId {
+        RoomId::parse(s).unwrap().to_owned()
+    }
 
-        use super::*;
-
-        crate::test_database::init();
-        crate::config::CONFIG.get_or_init(|| {
-            serde_json::from_value(json!({
-                "server_name": "dynamic.example", "db": {"url": "unused-test-config"}
-            }))
-            .unwrap()
-        });
-        let user: OwnedUserId = "@growing_list:dynamic.example".try_into().unwrap();
-        let device: OwnedDeviceId = "GROWING_LIST".into();
-        let mut joined = HashSet::new();
-        for i in 0..3 {
-            let room = rid(&format!("!growing_{i}:dynamic.example"));
-            diesel::insert_into(rooms::table)
-                .values(data::room::NewDbRoom {
-                    id: room.clone(),
-                    version: "11".into(),
-                    is_public: false,
-                    min_depth: 0,
-                    has_auth_chain_index: false,
-                    created_at: UnixMillis::now(),
-                })
-                .execute(&mut crate::data::db())
-                .await
-                .unwrap();
-            diesel::insert_into(room_users::table)
-                .values(data::room::NewDbRoomUser {
-                    event_id: format!("$growing_{i}:dynamic.example").try_into().unwrap(),
-                    event_sn: data::next_sn().await.unwrap(),
-                    room_id: room.clone(),
-                    room_server_id: None,
-                    user_id: user.clone(),
-                    user_server_id: user.server_name().to_owned(),
-                    sender_id: user.clone(),
-                    membership: "join".into(),
-                    forgotten: false,
-                    display_name: None,
-                    avatar_url: None,
-                    state_data: None,
-                    created_at: UnixMillis::now(),
-                })
-                .execute(&mut crate::data::db())
-                .await
-                .unwrap();
-            joined.insert(room);
-        }
-
-        let sync = |end: usize, since: crate::event::SyncPosition| {
-            let (user, device) = (&user, &device);
-            async move {
-                let mut body: SyncEventsReqBody = serde_json::from_value(json!({
-                    "conn_id": "room-list",
-                    "lists": {"all_rooms": {"ranges": [[0, end]], "timeline_limit": 0}}
-                }))
-                .unwrap();
-                let (known, _, _, generation) = update_sync_request_with_cache_and_generation(
-                    user.clone(),
-                    device.clone(),
-                    &mut body,
-                )
-                .await;
-                sync_events_for_request(user, device, since, &body, &known, generation)
-                    .await
-                    .unwrap()
-            }
-        };
-        let first = sync(0, 0.into()).await;
-        let first_pos: crate::event::SyncPosition = first.pos.parse().unwrap();
-        assert_eq!(first.lists["all_rooms"].count, 3);
-        let first_window = window_from_sync_ops(&first.lists["all_rooms"].ops);
-        assert_eq!(first_window.len(), 1);
-        assert_eq!(first_pos.event_sn, data::curr_sn().await.unwrap() + 1);
-
-        // Element X grows the range at the same event position. Count alone
-        // makes the client advance without learning about the other rooms.
-        let expanded = sync(2, first_pos.clone()).await;
-        let list = &expanded.lists["all_rooms"];
-        assert_eq!(list.count, 3);
-        let window = window_from_sync_ops(&list.ops);
-        assert_eq!(window.values().cloned().collect::<HashSet<_>>(), joined);
-        for room in window.values().skip(1) {
-            assert_eq!(expanded.rooms[room].initial, Some(true));
-        }
-
-        // Drop that response and retry with the previously acknowledged token.
-        let retry = sync(2, first_pos).await;
-        assert_eq!(window_from_sync_ops(&retry.lists["all_rooms"].ops), window);
-        let pos: crate::event::SyncPosition = retry.pos.parse().unwrap();
-        assert_eq!(pos.event_sn, data::curr_sn().await.unwrap() + 1);
-
-        // Once acknowledged, the same window can go back to the idle fast path.
-        let unchanged = sync(2, pos).await;
-        assert_eq!(unchanged.lists["all_rooms"].count, 3);
-        assert!(unchanged.lists["all_rooms"].ops.is_empty());
-        assert!(unchanged.rooms.is_empty());
+    #[test]
+    fn to_device_since_token_validation_bounds() {
+        assert_eq!(super::parse_to_device_since(None, 10).unwrap(), None);
+        assert_eq!(
+            super::parse_to_device_since(Some("0"), 10).unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            super::parse_to_device_since(Some("10"), 10).unwrap(),
+            Some(10)
+        );
+        assert!(super::parse_to_device_since(Some("-1"), 10).is_err());
+        assert!(super::parse_to_device_since(Some("11"), 10).is_err());
+        assert!(super::parse_to_device_since(Some("abc"), 10).is_err());
     }
 
     #[tokio::test]
     #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
     async fn database_idle_sync_delivers_and_independently_acknowledges_to_device() {
-        use serde_json::json;
-
-        use super::*;
+        use salvo::prelude::*;
+        use salvo::test::{ResponseExt, TestClient};
+        use serde_json::{Value, json};
 
         crate::test_database::init();
         crate::config::CONFIG.get_or_init(|| {
             serde_json::from_value(json!({
-                "server_name": "dynamic.example", "db": {"url": "unused-test-config"}
+                "server_name": "todevice.example",
+                "db": {"url": "unused-test-config"},
+                "ip_range_denylist": [],
             }))
             .unwrap()
         });
-        let user: OwnedUserId = "@sas_idle:dynamic.example".try_into().unwrap();
-        let device: OwnedDeviceId = "SAS_PHONE".into();
-        let mut body: SyncEventsReqBody = serde_json::from_value(json!({
-            "extensions": {"to_device": {"enabled": true}}
-        }))
-        .unwrap();
-        data::user::device::add_to_device_event(
-            &user,
-            &user,
-            &device,
-            "m.key.verification.key",
-            json!({"key": "first"}),
-        )
-        .await
-        .unwrap();
-        let idle = data::curr_sn().await.unwrap() + 1;
-        let first = sync_events(&user, &device, idle, &body, &KnownRooms::new())
-            .await
-            .unwrap();
-        assert!(!first.is_empty_for_long_poll());
-        let first = first.extensions.to_device.unwrap();
-        assert_eq!(first.events.len(), 1);
+        let service = Service::new(crate::routing::root());
+        let sync_url =
+            "http://localhost/_matrix/client/unstable/org.matrix.simplified_msc3575/sync";
 
-        // The old extension token removes only the first key, preserving a new one
-        // at the exclusive boundary even though the global position includes both.
-        data::user::device::add_to_device_event(
-            &user,
-            &user,
-            &device,
-            "m.key.verification.mac",
-            json!({"mac": {}}),
-        )
-        .await
-        .unwrap();
-        // Advancing the global position alone must replay both unacknowledged messages.
-        let idle = data::curr_sn().await.unwrap() + 1;
-        let retry = sync_events(&user, &device, idle, &body, &KnownRooms::new())
+        let alice =
+            crate::core::UserId::parse(format!("@td_alice:{}", crate::config::server_name()))
+                .unwrap();
+        let bob = crate::core::UserId::parse(format!("@td_bob:{}", crate::config::server_name()))
+            .unwrap();
+        for (user, token) in [(&alice, "td-alice-tok"), (&bob, "td-bob-tok")] {
+            crate::data::user::create_user(&crate::data::user::NewDbUser {
+                id: user.clone(),
+                ty: None,
+                is_admin: false,
+                is_guest: false,
+                is_local: true,
+                localpart: user.localpart().to_owned(),
+                server_name: user.server_name().to_owned(),
+                appservice_id: None,
+                created_at: crate::core::UnixMillis::now(),
+            })
             .await
             .unwrap();
-        assert_eq!(retry.extensions.to_device.unwrap().events.len(), 2);
-        body.extensions.to_device.since = Some(first.next_batch);
-        let idle = data::curr_sn().await.unwrap() + 1;
-        let second = sync_events(&user, &device, idle, &body, &KnownRooms::new())
-            .await
-            .unwrap();
-        let second = second.extensions.to_device.unwrap();
-        assert_eq!(second.events.len(), 1);
-        let event = serde_json::to_value(&second.events[0]).unwrap();
-        assert_eq!(event["type"], "m.key.verification.mac");
-        body.extensions.to_device.since = Some(second.next_batch);
-        let acked = sync_events(&user, &device, idle, &body, &KnownRooms::new())
-            .await
-            .unwrap();
-        assert!(acked.is_empty_for_long_poll());
-        assert!(acked.extensions.to_device.unwrap().events.is_empty());
-
-        for invalid in [
-            "invalid".to_owned(),
-            "-1".to_owned(),
-            (idle + 1).to_string(),
-        ] {
-            body.extensions.to_device.since = Some(invalid);
-            assert!(
-                sync_events(&user, &device, idle, &body, &KnownRooms::new())
-                    .await
-                    .is_err()
-            );
+            let dev: crate::core::OwnedDeviceId = "D".into();
+            crate::data::user::device::create_device(user, &dev, token, None, None)
+                .await
+                .unwrap();
         }
+
+        // Send first to-device message while to_device extension is not yet enabled on alice's
+        // connection.
+        let r1 = TestClient::put(
+            "http://localhost/_matrix/client/v3/sendToDevice/com.example.td/txn-td-1",
+        )
+        .add_header("Authorization", "Bearer td-bob-tok", true)
+        .json(&json!({"messages": {alice.as_str(): {"D": {"seq": 1}}}}))
+        .send(&service)
+        .await;
+        assert_eq!(r1.status_code, Some(StatusCode::OK));
+
+        // Initial sync WITHOUT to_device enabled advances `pos` past message 1.
+        let mut s0 = TestClient::post(format!("{sync_url}?timeout=0"))
+            .add_header("Authorization", "Bearer td-alice-tok", true)
+            .json(&json!({"conn_id": "td-conn"}))
+            .send(&service)
+            .await;
+        assert_eq!(s0.status_code, Some(StatusCode::OK));
+        let pos0 = s0.take_json::<Value>().await.unwrap()["pos"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Enabling to_device on an idle poll at pos0 must STILL deliver message 1 (not deleted by
+        // pos!).
+        let mut s1 = TestClient::post(format!("{sync_url}?timeout=0&pos={pos0}"))
+            .add_header("Authorization", "Bearer td-alice-tok", true)
+            .json(&json!({
+                "conn_id": "td-conn",
+                "extensions": { "to_device": { "enabled": true } }
+            }))
+            .send(&service)
+            .await;
+        assert_eq!(s1.status_code, Some(StatusCode::OK));
+        let body1 = s1.take_json::<Value>().await.unwrap();
+        let events1 = body1["extensions"]["to_device"]["events"]
+            .as_array()
+            .unwrap();
+        assert_eq!(events1.len(), 1, "{body1}");
+        assert_eq!(events1[0]["content"]["seq"], 1, "{body1}");
+        let td_batch1 = body1["extensions"]["to_device"]["next_batch"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let pos1 = body1["pos"].as_str().unwrap().to_owned();
+
+        // Send message 2.
+        let r2 = TestClient::put(
+            "http://localhost/_matrix/client/v3/sendToDevice/com.example.td/txn-td-2",
+        )
+        .add_header("Authorization", "Bearer td-bob-tok", true)
+        .json(&json!({"messages": {alice.as_str(): {"D": {"seq": 2}}}}))
+        .send(&service)
+        .await;
+        assert_eq!(r2.status_code, Some(StatusCode::OK));
+
+        // Advancing `pos` without `to_device.since` must NOT delete message 1: both 1 and 2 are
+        // returned.
+        let mut s2 = TestClient::post(format!("{sync_url}?timeout=0&pos={pos1}"))
+            .add_header("Authorization", "Bearer td-alice-tok", true)
+            .json(&json!({
+                "conn_id": "td-conn",
+                "extensions": { "to_device": { "enabled": true } }
+            }))
+            .send(&service)
+            .await;
+        assert_eq!(s2.status_code, Some(StatusCode::OK));
+        let body2 = s2.take_json::<Value>().await.unwrap();
+        assert_eq!(
+            body2["extensions"]["to_device"]["events"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2,
+            "{body2}"
+        );
+        let pos2 = body2["pos"].as_str().unwrap().to_owned();
+
+        // Passing td_batch1 as `since` removes only message 1 and returns message 2.
+        let mut s3 = TestClient::post(format!("{sync_url}?timeout=0&pos={pos2}"))
+            .add_header("Authorization", "Bearer td-alice-tok", true)
+            .json(&json!({
+                "conn_id": "td-conn",
+                "extensions": { "to_device": { "enabled": true, "since": td_batch1 } }
+            }))
+            .send(&service)
+            .await;
+        assert_eq!(s3.status_code, Some(StatusCode::OK));
+        let body3 = s3.take_json::<Value>().await.unwrap();
+        let events3 = body3["extensions"]["to_device"]["events"]
+            .as_array()
+            .unwrap();
+        assert_eq!(events3.len(), 1, "{body3}");
+        assert_eq!(events3[0]["content"]["seq"], 2, "{body3}");
+        let td_batch3 = body3["extensions"]["to_device"]["next_batch"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let pos3 = body3["pos"].as_str().unwrap().to_owned();
+
+        // Passing td_batch3 clears the queue. Empty `to_device.events` (and an otherwise empty
+        // `extensions` object) are omitted on serialization by `skip_serializing_if`.
+        let mut s4 = TestClient::post(format!("{sync_url}?timeout=0&pos={pos3}"))
+            .add_header("Authorization", "Bearer td-alice-tok", true)
+            .json(&json!({
+                "conn_id": "td-conn",
+                "extensions": { "to_device": { "enabled": true, "since": td_batch3 } }
+            }))
+            .send(&service)
+            .await;
+        assert_eq!(s4.status_code, Some(StatusCode::OK));
+        let body4 = s4.take_json::<Value>().await.unwrap();
+        assert!(
+            body4["extensions"]["to_device"]
+                .get("events")
+                .is_none_or(|events| events.as_array().is_some_and(Vec::is_empty)),
+            "{body4}"
+        );
+        let alice_dev: crate::core::OwnedDeviceId = "D".into();
+        assert!(
+            crate::data::user::device::get_to_device_events(&alice, &alice_dev, None, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Invalid since values must be rejected with 400 M_INVALID_PARAM.
+        let mut bad = TestClient::post(format!("{sync_url}?timeout=0&pos={pos3}"))
+            .add_header("Authorization", "Bearer td-alice-tok", true)
+            .json(&json!({
+                "conn_id": "td-conn",
+                "extensions": { "to_device": { "enabled": true, "since": "not-a-number" } }
+            }))
+            .send(&service)
+            .await;
+        assert_eq!(bad.status_code, Some(StatusCode::BAD_REQUEST));
+        assert_eq!(
+            bad.take_json::<Value>().await.unwrap()["errcode"],
+            "M_INVALID_PARAM"
+        );
     }
 
-    fn rid(s: &str) -> OwnedRoomId {
-        RoomId::parse(s).unwrap().to_owned()
+    #[tokio::test]
+    #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
+    async fn database_idle_sync_delivers_growing_room_list() {
+        use salvo::prelude::*;
+        use salvo::test::{ResponseExt, TestClient};
+        use serde_json::{Value, json};
+
+        crate::test_database::init();
+        crate::config::CONFIG.get_or_init(|| {
+            serde_json::from_value(json!({
+                "server_name": "growlist.example",
+                "db": {"url": "unused-test-config"},
+                "ip_range_denylist": [],
+            }))
+            .unwrap()
+        });
+        let service = Service::new(crate::routing::root());
+        let sync_url =
+            "http://localhost/_matrix/client/unstable/org.matrix.simplified_msc3575/sync";
+
+        let alice =
+            crate::core::UserId::parse(format!("@grow_alice:{}", crate::config::server_name()))
+                .unwrap();
+        crate::data::user::create_user(&crate::data::user::NewDbUser {
+            id: alice.clone(),
+            ty: None,
+            is_admin: false,
+            is_guest: false,
+            is_local: true,
+            localpart: alice.localpart().to_owned(),
+            server_name: alice.server_name().to_owned(),
+            appservice_id: None,
+            created_at: crate::core::UnixMillis::now(),
+        })
+        .await
+        .unwrap();
+        let dev: crate::core::OwnedDeviceId = "D".into();
+        crate::data::user::device::create_device(&alice, &dev, "grow-alice-tok", None, None)
+            .await
+            .unwrap();
+
+        let mut room_ids = Vec::new();
+        for i in 0..3 {
+            let mut res = TestClient::post("http://localhost/_matrix/client/v3/createRoom")
+                .add_header("Authorization", "Bearer grow-alice-tok", true)
+                .json(&json!({"name": format!("Grow Room {i}")}))
+                .send(&service)
+                .await;
+            assert_eq!(res.status_code, Some(StatusCode::OK));
+            room_ids.push(
+                res.take_json::<Value>().await.unwrap()["room_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+        }
+
+        // 1. Initial sync asks for range [0, 0] -> receives 1 room and count=3.
+        let mut s1 = TestClient::post(format!("{sync_url}?timeout=0"))
+            .add_header("Authorization", "Bearer grow-alice-tok", true)
+            .json(&json!({
+                "conn_id": "grow-conn",
+                "lists": {
+                    "all": {
+                        "ranges": [[0, 0]],
+                        "timeline_limit": 0
+                    }
+                }
+            }))
+            .send(&service)
+            .await;
+        assert_eq!(s1.status_code, Some(StatusCode::OK));
+        let b1 = s1.take_json::<Value>().await.unwrap();
+        assert_eq!(b1["lists"]["all"]["count"], 3, "{b1}");
+        assert_eq!(b1["rooms"].as_object().unwrap().len(), 1, "{b1}");
+        let pos1 = b1["pos"].as_str().unwrap().to_owned();
+
+        // 2. Idle poll grows range to [0, 2] at the same event position -> must deliver the 2 new
+        //    rooms with initial=true!
+        let mut s2 = TestClient::post(format!("{sync_url}?timeout=0&pos={pos1}"))
+            .add_header("Authorization", "Bearer grow-alice-tok", true)
+            .json(&json!({
+                "conn_id": "grow-conn",
+                "lists": {
+                    "all": {
+                        "ranges": [[0, 2]],
+                        "timeline_limit": 0
+                    }
+                }
+            }))
+            .send(&service)
+            .await;
+        assert_eq!(s2.status_code, Some(StatusCode::OK));
+        let b2 = s2.take_json::<Value>().await.unwrap();
+        assert_eq!(b2["lists"]["all"]["count"], 3, "{b2}");
+        // The first room was already acknowledged by pos1. It may appear
+        // in the expanded response but need not be replayed on retry.
+        room_ids.retain(|id| b1["rooms"].get(id).is_none());
+        assert_eq!(room_ids.len(), 2, "{b1}");
+        for id in &room_ids {
+            assert_eq!(b2["rooms"][id]["initial"], true, "{b2}");
+        }
+        let pos2 = b2["pos"].as_str().unwrap().to_owned();
+
+        // 3. Retry with pos1 (simulating dropped s2 response) must still deliver the new window!
+        let mut s2_retry = TestClient::post(format!("{sync_url}?timeout=0&pos={pos1}"))
+            .add_header("Authorization", "Bearer grow-alice-tok", true)
+            .json(&json!({
+                "conn_id": "grow-conn",
+                "lists": {
+                    "all": {
+                        "ranges": [[0, 2]],
+                        "timeline_limit": 0
+                    }
+                }
+            }))
+            .send(&service)
+            .await;
+        assert_eq!(s2_retry.status_code, Some(StatusCode::OK));
+        let b2_retry = s2_retry.take_json::<Value>().await.unwrap();
+        assert!(
+            room_ids
+                .iter()
+                .all(|id| b2_retry["rooms"][id]["initial"] == true),
+            "unacknowledged grown range must be re-sent on retry: {b2_retry}"
+        );
+
+        // 4. Acknowledging pos2 with unchanged range [0, 2] returns count only (idle fast path).
+        let mut s3 = TestClient::post(format!("{sync_url}?timeout=0&pos={pos2}"))
+            .add_header("Authorization", "Bearer grow-alice-tok", true)
+            .json(&json!({
+                "conn_id": "grow-conn",
+                "lists": {
+                    "all": {
+                        "ranges": [[0, 2]],
+                        "timeline_limit": 0
+                    }
+                }
+            }))
+            .send(&service)
+            .await;
+        assert_eq!(s3.status_code, Some(StatusCode::OK));
+        let b3 = s3.take_json::<Value>().await.unwrap();
+        assert_eq!(b3["lists"]["all"]["count"], 3, "{b3}");
+        assert!(
+            b3.get("rooms")
+                .is_none_or(|r| r.as_object().unwrap().is_empty()),
+            "acknowledged unchanged range must return count only: {b3}"
+        );
     }
 
     #[tokio::test]
@@ -5011,7 +5289,9 @@ mod tests {
             .collect();
         let dms = HashSet::new();
 
-        let active = compute_active_rooms(&ReqList::default(), &invited, &joined, &all, &dms).await;
+        let active = compute_active_rooms(&ReqList::default(), &invited, &joined, &all, &dms)
+            .await
+            .unwrap();
 
         assert_eq!(active.len(), 3);
     }
@@ -5037,7 +5317,9 @@ mod tests {
             is_invite: Some(true),
             ..Default::default()
         });
-        let active = compute_active_rooms(&list, &invited, &joined, &all, &dms).await;
+        let active = compute_active_rooms(&list, &invited, &joined, &all, &dms)
+            .await
+            .unwrap();
 
         assert_eq!(active.len(), 1);
     }
@@ -5060,7 +5342,9 @@ mod tests {
             is_invite: Some(false),
             ..Default::default()
         });
-        let active = compute_active_rooms(&list, &invited, &joined, &all, &dms).await;
+        let active = compute_active_rooms(&list, &invited, &joined, &all, &dms)
+            .await
+            .unwrap();
 
         assert_eq!(active.len(), 2);
     }
@@ -5081,7 +5365,9 @@ mod tests {
             is_dm: Some(true),
             ..Default::default()
         });
-        let active = compute_active_rooms(&list, &invited, &joined, &all, &dms).await;
+        let active = compute_active_rooms(&list, &invited, &joined, &all, &dms)
+            .await
+            .unwrap();
 
         assert_eq!(active.len(), 1);
         assert_eq!(active[0], &*r_dm);
@@ -5101,7 +5387,9 @@ mod tests {
             is_dm: Some(false),
             ..Default::default()
         });
-        let active = compute_active_rooms(&list, &invited, &joined, &all, &dms).await;
+        let active = compute_active_rooms(&list, &invited, &joined, &all, &dms)
+            .await
+            .unwrap();
 
         assert_eq!(active.len(), 1);
         assert_eq!(active[0], &*r_other);

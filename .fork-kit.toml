@@ -14,48 +14,16 @@ branch = "patched"
 ignore = [".github/**", "docs/custom-fork.md", "Dockerfile.custom"]
 
 [[patch]]
-id = "room-tags"
-summary = "Room tags at /user/{user_id}/rooms/{room_id}/tags with flat PUT bodies and path-user authorization"
-paths = [
-  "crates/core/src/client/tag.rs",
-  "crates/server/src/routing/client/user/tag.rs",
-  "crates/server/src/routing/client/room/tag.rs",
-  "crates/server/src/routing/client/room.rs",
-  "crates/server/src/routing/client/user.rs",
-  "crates/server/src/routing/client/user/room_preferences_tests.rs",
-]
-tests = ["room_preferences_tests", "tests/custom_idle_sync.py"]
+id = "sliding-sync-unread-counts"
+summary = "Deliver changed unread counts on sliding sync even with the receipts extension disabled"
+paths = ["crates/server/src/sync_v5.rs", "crates/server/src/routing/client/user.rs", "crates/server/src/routing/client/user/room_preferences_tests.rs"]
+tests = ["http_reading_old_events_clears_counts_without_new_timeline_events"]
 
 [[patch]]
-id = "unread-counts"
-summary = "Read counts from the receipt's stream position; push summaries advance the per-room notification cursor"
-paths = [
-  "crates/data/src/room/receipt.rs",
-  "crates/server/src/room/push_action.rs",
-  "crates/server/src/room/user.rs",
-  "crates/server/src/sync_v3.rs",
-  "crates/server/src/sync_v3/thread_notification_tests.rs",
-]
-tests = ["thread_notification_tests", "tests/custom_idle_sync.py"]
-
-[[patch]]
-id = "invite-join-state"
-summary = "Deliver invite-to-join state without timeline events"
-paths = ["crates/server/src/room/timeline.rs", "crates/server/src/sync_v3.rs", "crates/server/src/sync_v3/invite_join_tests.rs"]
-tests = ["invite_join_tests"]
-
-[[patch]]
-id = "sync-wakeups"
-summary = "Prompt local sync wakeups and independent to-device acknowledgements (verification latency)"
-paths = [
-  "crates/data/src/lib.rs",
-  "crates/data/src/sync_watch.rs",
-  "crates/data/src/room/transaction_id.rs",
-  "crates/data/src/room/typing.rs",
-  "crates/data/src/user/device.rs",
-  "crates/server/src/watcher.rs",
-  "crates/server/src/routing/federation/transaction.rs",
-]
+id = "sliding-sync-membership-batching"
+summary = "Batch current membership reads for rooms selected by Sliding Sync (palpo-im/palpo#842)"
+paths = ["crates/server/src/room/user.rs", "crates/server/src/sync_v5.rs", "crates/server/src/sync_v5/quiet_rooms_tests.rs"]
+tests = ["review_sliding_sync_batches_idle_room_memberships"]
 
 [[patch]]
 id = "device-lists-batching"
@@ -68,23 +36,6 @@ id = "state-lookup-caches"
 summary = "Statement-count regression test for upstream's immutable state lookup caches (palpo-im/palpo#806)"
 paths = ["crates/server/src/room.rs", "crates/server/src/room/state_lookup_cache_tests.rs"]
 tests = ["room::state_lookup_cache_tests::review_state_lookups_reuse_immutable_ids"]
-
-[[patch]]
-id = "sliding-sync-idle-window"
-summary = "Send new list positions and room data when a client grows its room list during an idle poll"
-paths = ["crates/server/src/sync_v5.rs", "crates/server/src/routing/client/sync_msc4186.rs"]
-tests = ["tests/custom_idle_sync.py"]
-
-[[patch]]
-id = "sync-v3-review"
-summary = "Classic sync: skip unchanged rooms under thread-count filters; activity and resource review tests"
-paths = [
-  "crates/server/src/sync_v3.rs",
-  "crates/server/src/routing/client/sync_v3.rs",
-  "crates/server/src/sync_v3/activity_review_tests.rs",
-  "crates/server/src/sync_v3/protocol_contract_tests.rs",
-  "crates/server/src/sync_v3/resource_review_tests.rs",
-]
 
 [[patch]]
 id = "deferred-replication-wait"
@@ -102,12 +53,6 @@ paths = [
 tests = ["deferred_replication_wait_commits_locally_until_a_barrier"]
 
 [[patch]]
-id = "sliding-sync-quiet-rooms"
-summary = "Sliding sync rules out idle known rooms in one statement instead of dozens of queries per room"
-paths = ["crates/server/src/sync_v5.rs", "crates/server/src/sync_v5/quiet_rooms_tests.rs"]
-tests = ["review_idle_known_rooms_are_skipped_and_changes_still_arrive"]
-
-[[patch]]
 id = "regression-suite"
 summary = "The fork's HTTP and Complement regressions"
 paths = ["tests/custom_idle_sync.py", "tests/README.md", "tests/complement/patches/**"]
@@ -117,3 +62,24 @@ id = "s3-media-signing"
 summary = "Enable OpenDAL's S3 request signing provider with default features disabled"
 paths = ["Cargo.lock", "crates/server/Cargo.toml", "crates/server/src/storage.rs"]
 tests = ["storage::tests::s3_media_download_can_be_signed"]
+
+[[patch]]
+id = "stream-lock-rolling-upgrade"
+summary = "Accept old fork lock modes while rolling out upstream's stream snapshot function"
+paths = ["crates/data/migrations/2026-11-30-000000_locked_stream_sn/**", "crates/data/migrations/2026-12-15-000000_locked_stream_sn/**"]
+
+[[patch]]
+id = "media-coordination"
+summary = "Release database media locks before object storage reads and writes (palpo-im/palpo#839)"
+paths = ["crates/data/migrations/2026-12-10-000001_media_fence_markers/**", "crates/data/src/media.rs", "crates/server/src/media.rs", "crates/server/src/media/coordination.rs", "crates/server/src/media/thumbnail.rs", "crates/server/src/media/upload.rs", "crates/server/src/routing/client/media.rs", "crates/server/src/routing/federation/media.rs"]
+
+[[patch]]
+id = "missing-join-history"
+summary = "Use the known join position when its historical state frame is missing (palpo-im/palpo#838)"
+paths = ["crates/server/src/room/user.rs"]
+tests = ["tests/custom_idle_sync.py"]
+
+[[patch]]
+id = "appservice-callback-url"
+summary = "Skip room event delivery to appservices without a callback URL (palpo-im/palpo#840)"
+paths = ["crates/server/src/room/timeline.rs"]

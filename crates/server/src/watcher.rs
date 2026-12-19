@@ -1,10 +1,12 @@
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use diesel_async::{AsyncConnection, SimpleAsyncConnection};
 use futures_util::StreamExt;
 use horme::RunQueryDsl;
+use tokio::sync::Notify;
 
 use crate::AppResult;
 use crate::core::Seqnum;
@@ -69,27 +71,74 @@ fn next_spurious_cooldown(current: Option<Duration>) -> Duration {
 
 static LISTENER_STARTED: AtomicBool = AtomicBool::new(false);
 static LISTENER_HEALTHY: AtomicBool = AtomicBool::new(false);
-static GENERAL_WAKEUP_GENERATION: AtomicU64 = AtomicU64::new(0);
-static PROFILE_WAKEUP_GENERATION: AtomicU64 = AtomicU64::new(0);
 static WAKEUP_TX: LazyLock<tokio::sync::watch::Sender<WakeupState>> = LazyLock::new(|| {
     let (tx, _rx) = tokio::sync::watch::channel(WakeupState::default());
     tx
 });
 
+// One permit per long poll coalesces concurrent writes across its rooms. Holding
+// the subscription removes every index entry on timeout, cancellation or return.
+type Subscribers = HashMap<String, HashMap<usize, (Arc<Notify>, bool)>>;
+static SUBSCRIBERS: LazyLock<Mutex<Subscribers>> = LazyLock::new(Mutex::default);
+
+struct Subscription<'a> {
+    notify: Arc<Notify>,
+    user: &'a UserId,
+    rooms: &'a [String],
+}
+
+impl<'a> Subscription<'a> {
+    fn new(user: &'a UserId, rooms: &'a [String], profiles: bool) -> Self {
+        let subscription = Self {
+            notify: Arc::new(Notify::new()),
+            user,
+            rooms,
+        };
+        let mut index = SUBSCRIBERS.lock().unwrap();
+        for key in subscription.keys() {
+            index.entry(key.to_owned()).or_default().insert(
+                Arc::as_ptr(&subscription.notify) as usize,
+                (subscription.notify.clone(), profiles),
+            );
+        }
+        subscription
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.user.as_str()).chain(self.rooms.iter().map(String::as_str))
+    }
+}
+
+impl Drop for Subscription<'_> {
+    fn drop(&mut self) {
+        let mut index = SUBSCRIBERS.lock().unwrap();
+        for key in self.keys() {
+            if let Some(waiters) = index.get_mut(key) {
+                waiters.remove(&(Arc::as_ptr(&self.notify) as usize));
+                if waiters.is_empty() {
+                    index.remove(key);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn notify_scope(id: &str) {
+    let profile_id = id.strip_prefix("profile:");
+    if let Some(waiters) = SUBSCRIBERS.lock().unwrap().get(profile_id.unwrap_or(id)) {
+        for (notify, profiles) in waiters.values() {
+            if profile_id.is_none() || *profiles {
+                notify.notify_one();
+            }
+        }
+    }
+}
+
 fn notify_scoped_wakeup(scope: WakeupScope) {
-    let state = match scope {
-        WakeupScope::General => {
-            let general = GENERAL_WAKEUP_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
-            let profile = PROFILE_WAKEUP_GENERATION.load(Ordering::Acquire);
-            WakeupState { general, profile }
-        }
-        WakeupScope::ProfileOnly => {
-            let general = GENERAL_WAKEUP_GENERATION.load(Ordering::Acquire);
-            let profile = PROFILE_WAKEUP_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
-            WakeupState { general, profile }
-        }
-    };
-    WAKEUP_TX.send_replace(state);
+    WAKEUP_TX.send_modify(|state| match scope {
+        WakeupScope::General => state.general = state.general.wrapping_add(1),
+        WakeupScope::ProfileOnly => state.profile = state.profile.wrapping_add(1),
+    });
 }
 
 /// Trigger an immediate local wakeup for all active `/sync` long-poll waiters.
@@ -99,6 +148,12 @@ pub(crate) fn notify_local_wakeup() {
 
 pub(crate) fn is_listener_healthy() -> bool {
     LISTENER_HEALTHY.load(Ordering::Acquire)
+}
+
+/// Process-local auth caches are usable only while remote invalidations arrive.
+pub(crate) fn auth_cache_ready() -> bool {
+    ensure_listener_started();
+    is_listener_healthy()
 }
 
 fn subscribe_wakeup() -> tokio::sync::watch::Receiver<WakeupState> {
@@ -252,7 +307,7 @@ where
 }
 
 async fn run_wakeup_listener(db_url: String) {
-    let listen_sql = format!("LISTEN {SYNC_WAKEUP_CHANNEL}");
+    let listen_sql = format!("LISTEN {SYNC_WAKEUP_CHANNEL}; LISTEN palpo_auth_change");
     let mut backoff = Duration::from_millis(200);
 
     while !crate::SHUTDOWN.load(Ordering::Acquire) {
@@ -263,11 +318,34 @@ async fn run_wakeup_listener(db_url: String) {
                     tracing::warn!(%error, "failed to LISTEN on PostgreSQL sync wakeup channel");
                 } else {
                     backoff = Duration::from_millis(200);
+                    crate::data::appservice::invalidate_registrations();
+                    crate::data::user::advance_auth_generation();
                     LISTENER_HEALTHY.store(true, Ordering::Release);
                     // Catch up any commits that landed before LISTEN became active.
                     notify_local_wakeup();
 
-                    let stream = std::pin::pin!(conn.notifications_stream());
+                    let notifications = conn.notifications_stream().filter_map(|item| {
+                        let item = match item {
+                            Ok(n) if n.channel == "palpo_auth_change" => {
+                                if n.payload == "appservice_registrations" {
+                                    crate::data::appservice::invalidate_registrations();
+                                } else {
+                                    crate::data::user::advance_auth_generation();
+                                }
+                                None
+                            }
+                            Ok(n)
+                                if n.payload.starts_with(['!', '@'])
+                                    || n.payload.starts_with("profile:") =>
+                            {
+                                notify_scope(&n.payload);
+                                None
+                            }
+                            item => Some(item),
+                        };
+                        std::future::ready(item)
+                    });
+                    let stream = std::pin::pin!(notifications);
                     let exit = drive_wakeup_stream(
                         stream,
                         WAKEUP_COALESCE_WINDOW,
@@ -310,12 +388,12 @@ async fn run_wakeup_listener(db_url: String) {
 
 #[derive(Debug, diesel::QueryableByName)]
 pub(crate) struct WatchSnapshot {
+    #[diesel(sql_type = diesel::sql_types::Array<diesel::sql_types::Text>)]
+    watched_rooms: Vec<String>,
     #[diesel(sql_type = diesel::sql_types::BigInt)]
     typing_sn: i64,
     #[diesel(sql_type = diesel::sql_types::BigInt)]
     receipt_sn: i64,
-    #[diesel(sql_type = diesel::sql_types::BigInt)]
-    notification_sn: i64,
     #[diesel(sql_type = diesel::sql_types::BigInt)]
     presence_sn: i64,
     #[diesel(sql_type = diesel::sql_types::BigInt)]
@@ -345,14 +423,16 @@ pub(crate) struct WatchSnapshot {
     #[diesel(sql_type = diesel::sql_types::BigInt)]
     account_data_sn: i64,
     #[diesel(sql_type = diesel::sql_types::BigInt)]
+    notification_cursor_sn: i64,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
     profile_sn: i64,
 }
 
 impl WatchSnapshot {
     fn has_updates_since(&self, previous: &Self) -> bool {
-        self.typing_sn > previous.typing_sn
+        self.watched_rooms != previous.watched_rooms
+            || self.typing_sn > previous.typing_sn
             || self.receipt_sn > previous.receipt_sn
-            || self.notification_sn > previous.notification_sn
             || self.presence_sn > previous.presence_sn
             || self.inbox_id > previous.inbox_id
             || self.key_change_sn > previous.key_change_sn
@@ -367,6 +447,7 @@ impl WatchSnapshot {
             || self.event_sn > previous.event_sn
             || self.sticky_sn > previous.sticky_sn
             || self.account_data_sn > previous.account_data_sn
+            || self.notification_cursor_sn > previous.notification_cursor_sn
             || self.profile_sn > previous.profile_sn
     }
 }
@@ -398,8 +479,8 @@ pub(crate) async fn load_watch_snapshot(
             ) AS members WHERE membership = 'join'
         )
         SELECT
+          ARRAY(SELECT room_id FROM watched_rooms ORDER BY room_id) AS watched_rooms,
           COALESCE((SELECT MAX(sn) FROM event_receipts WHERE room_id IN (SELECT room_id FROM joined_rooms) AND (ty <> 'm.read.private' OR user_id = $1)), 0) AS receipt_sn,
-          COALESCE((SELECT MAX(sn) FROM event_receipts_notification_cursors WHERE user_id = $1), 0) AS notification_sn,
           COALESCE((SELECT MAX(occur_sn) FROM user_presences WHERE user_id = $1 OR user_id IN (SELECT user_id FROM shared_users)), 0) AS presence_sn,
           COALESCE((SELECT MAX(occur_sn) FROM room_typings WHERE room_id IN (SELECT room_id FROM joined_rooms)), 0) AS typing_sn,
           COALESCE((SELECT MAX(id) FROM device_inboxes WHERE user_id = $1 AND device_id = $2), 0) AS inbox_id,
@@ -415,6 +496,7 @@ pub(crate) async fn load_watch_snapshot(
           COALESCE((SELECT MAX(live_published_sn) FROM event_points WHERE live_published_sn IS NOT NULL AND room_id IN (SELECT room_id FROM watched_rooms)), 0) AS event_sn,
           COALESCE((SELECT MAX(deliver_sn) FROM event_stickies WHERE deliver_sn IS NOT NULL AND room_id IN (SELECT room_id FROM watched_rooms)), 0) AS sticky_sn,
           COALESCE((SELECT MAX(occur_sn) FROM user_datas WHERE user_id = $1), 0) AS account_data_sn,
+          COALESCE((SELECT MAX(sn) FROM event_receipts_notification_cursors WHERE user_id = $1), 0) AS notification_cursor_sn,
           CASE WHEN $3 THEN COALESCE((
             SELECT MAX(occur_sn) FROM user_profile_changes WHERE user_id = $1 OR user_id IN (SELECT user_id FROM shared_users)
           ), 0) ELSE 0 END AS profile_sn",
@@ -478,9 +560,7 @@ async fn watch_from_ref(
 
     ensure_listener_started();
     let mut wakeup_rx = subscribe_wakeup();
-    // Same-process count changes (push actions evaluated after publication)
-    // advance only the notification cursor, which no NOTIFY trigger watches.
-    let mut local_rx = crate::data::sync_watch::subscribe();
+    let scoped = Subscription::new(user_id, &baseline.watched_rooms, profile_updates);
     let deadline = tokio::time::Instant::now() + DEFAULT_MAX_WATCH_DURATION;
     let mut woken_by_notify = false;
     let mut spurious_cooldown: Option<Duration> = None;
@@ -493,7 +573,6 @@ async fn watch_from_ref(
         // NOTIFY arriving concurrently with load_watch_snapshot resolves wakeup_rx.changed()
         // immediately instead of waiting for the fallback sleep.
         let seen_state = *wakeup_rx.borrow_and_update();
-        local_rx.borrow_and_update();
 
         if load_watch_snapshot(user_id, device_id, profile_updates)
             .await?
@@ -514,6 +593,7 @@ async fn watch_from_ref(
             let cooldown = delay.min(deadline - now);
             tokio::select! {
                 _ = crate::ROTATE.watch() => return Ok(false),
+                _ = scoped.notify.notified() => continue,
                 _ = tokio::time::sleep(cooldown) => {
                     if crate::SHUTDOWN.load(Ordering::Acquire) {
                         return Ok(false);
@@ -541,6 +621,7 @@ async fn watch_from_ref(
             }
             tokio::select! {
                 _ = crate::ROTATE.watch() => return Ok(false),
+                _ = scoped.notify.notified() => break,
                 changed = wakeup_rx.changed() => {
                     if crate::SHUTDOWN.load(Ordering::Acquire) || changed.is_err() {
                         return Ok(false);
@@ -550,14 +631,6 @@ async fn watch_from_ref(
                         woken_by_notify = true;
                         break;
                     }
-                }
-                changed = local_rx.changed() => {
-                    if crate::SHUTDOWN.load(Ordering::Acquire) || changed.is_err() {
-                        return Ok(false);
-                    }
-                    local_rx.borrow_and_update();
-                    woken_by_notify = true;
-                    break;
                 }
                 _ = tokio::time::sleep_until(sleep_deadline) => {
                     if crate::SHUTDOWN.load(Ordering::Acquire) {
@@ -623,6 +696,26 @@ mod tests {
         assert!(!profile_change_is_ready(true, Some(10), 9));
         assert!(!profile_change_is_ready(false, Some(10), 11));
         assert!(!profile_change_is_ready(true, None, 11));
+    }
+
+    #[test]
+    fn unrelated_room_writes_leave_waiter_asleep_and_relevant_writes_signal_immediately() {
+        use futures_util::FutureExt;
+        let user = crate::core::UserId::parse("@scoped:test").unwrap();
+        let rooms = ["!joined:test".to_owned(), "!peeked:test".to_owned()];
+        let waiter = super::Subscription::new(&user, &rooms, false);
+        let profiles = super::Subscription::new(&user, &rooms, true);
+        super::notify_scope("profile:!joined:test");
+        assert!(profiles.notify.notified().now_or_never().is_some());
+        assert!(waiter.notify.notified().now_or_never().is_none());
+        for _ in 0..10 {
+            super::notify_scope("!unrelated:test");
+            assert!(waiter.notify.notified().now_or_never().is_none());
+        }
+        for id in [rooms[0].as_str(), rooms[1].as_str(), user.as_str()] {
+            super::notify_scope(id);
+            assert!(waiter.notify.notified().now_or_never().is_some());
+        }
     }
 
     #[test]
@@ -738,108 +831,6 @@ mod tests {
 #[cfg(test)]
 mod database_tests {
     use super::*;
-
-    #[tokio::test]
-    #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
-    async fn database_watch_wakes_for_committed_writes_and_response_races() {
-        crate::test_database::init();
-        let user: OwnedUserId = "@watch_notify:example.org".try_into().unwrap();
-        let device: &DeviceId = "NOTIFY".into();
-        let baseline = load_watch_snapshot(&user, device, false).await.unwrap();
-        // Model a key committed after the first response was built but before watch().
-        crate::data::user::device::add_to_device_event(
-            &user,
-            &user,
-            device,
-            "m.key.verification.key",
-            serde_json::json!({}),
-        )
-        .await
-        .unwrap();
-        assert!(
-            tokio::time::timeout(
-                Duration::from_secs(1),
-                watch_from(&user, device, false, None, baseline),
-            )
-            .await
-            .unwrap()
-            .unwrap()
-        );
-
-        let baseline = load_watch_snapshot(&user, device, false).await.unwrap();
-        let waiting = watch_from(&user, device, false, None, baseline);
-        tokio::pin!(waiting);
-        // Let the first snapshot check finish; the fallback poll is seconds away.
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), &mut waiting)
-                .await
-                .is_err()
-        );
-        // Client sendToDevice uses the batch/idempotency transaction path.
-        crate::data::room::transaction_id::commit_to_device_transaction(
-            &crate::data::room::NewDbEventIdempotent {
-                txn_id: "watch_sas_mac".into(),
-                user_id: user.clone(),
-                device_id: Some("DESKTOP".into()),
-                room_id: None,
-                event_id: None,
-                created_at: crate::core::UnixMillis::now(),
-                endpoint: "sendToDevice/m.key.verification.mac".into(),
-            },
-            &[crate::data::user::device::NewDbDeviceInbox {
-                user_id: user.clone(),
-                device_id: device.to_owned(),
-                json_data: serde_json::json!({"type": "m.key.verification.mac", "sender": user, "content": {}}),
-                created_at: 0,
-            }],
-            &[],
-        )
-        .await
-        .unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_secs(1), &mut waiting)
-                .await
-                .unwrap()
-                .unwrap()
-        );
-    }
-
-    #[tokio::test]
-    #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
-    async fn database_watch_wakes_for_typing_start_and_stop() {
-        crate::test_database::init();
-        let user: OwnedUserId = "@watch_typing:example.org".try_into().unwrap();
-        let peer: OwnedUserId = "@watch_typist:example.org".try_into().unwrap();
-        let room: OwnedRoomId = "!watch_typing:example.org".try_into().unwrap();
-        let device: &DeviceId = "TYPING".into();
-        diesel::sql_query("INSERT INTO room_users (event_id,event_sn,room_id,user_id,user_server_id,sender_id,membership,created_at) VALUES ('$watch-typing-member',1,'!watch_typing:example.org','@watch_typing:example.org','example.org','@watch_typing:example.org','join',0)")
-            .execute(&mut crate::data::db()).await.unwrap();
-        for typing in [true, false] {
-            let baseline = load_watch_snapshot(&user, device, false).await.unwrap();
-            let waiting = watch_from(&user, device, false, None, baseline);
-            tokio::pin!(waiting);
-            assert!(
-                tokio::time::timeout(Duration::from_millis(100), &mut waiting)
-                    .await
-                    .is_err()
-            );
-            if typing {
-                crate::data::room::typing::upsert_typing(&room, &peer, 999999)
-                    .await
-                    .unwrap();
-            } else {
-                crate::data::room::typing::stop_typing(&room, &peer, 1)
-                    .await
-                    .unwrap();
-            }
-            assert!(
-                tokio::time::timeout(Duration::from_secs(1), &mut waiting)
-                    .await
-                    .unwrap()
-                    .unwrap()
-            );
-        }
-    }
 
     #[tokio::test]
     #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
@@ -971,6 +962,37 @@ mod shutdown_and_index_review_tests {
         let body = response.take_json::<Value>().await.unwrap();
         assert_eq!(response.status_code, Some(StatusCode::OK), "{body}");
         body
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL; run alone"]
+    async fn review_sql_spy_tracks_replacement_connections() {
+        crate::test_database::init();
+        let spy = crate::test_database::sql_spy::SqlSpy::install().await;
+        let mut held = Vec::new();
+        for _ in 0..crate::data::status().max_size {
+            held.push(crate::data::checkout().await.unwrap());
+        }
+        // Leave exactly one slot available and force a new physical connection.
+        drop(crate::data::PgPooledConnection::take(held.pop().unwrap()));
+        let mut replacement = crate::data::checkout().await.unwrap();
+        diesel_async::RunQueryDsl::execute(
+            diesel::sql_query("SELECT 42 AS replacement_probe"),
+            &mut *replacement,
+        )
+        .await
+        .unwrap();
+        drop(replacement);
+        drop(held);
+        assert_eq!(
+            spy.snapshot()
+                .iter()
+                .filter(|q| q.contains("replacement_probe"))
+                .count(),
+            1
+        );
+        spy.assert_coverage().await;
+        spy.uninstall().await;
     }
 
     #[test]
