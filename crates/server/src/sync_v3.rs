@@ -60,38 +60,6 @@ struct RoomPublication {
 
 /// Capture per-room publication frames with bounded SQL batches. These bounds
 /// match the scalar lookup; current room tips may be newer than this response.
-///
-/// Each room first reads only its newest publication from
-/// `(room_id, live_published_sn DESC)`. When that row is accepted it is the
-/// answer; otherwise the lazily executed second branch scans for the newest
-/// accepted publication. This avoids sorting every publication of every room.
-const CAPTURED_FRAMES_QUERY: &str = "\
-    SELECT r.room_id, p.frame_id, p.sn \
-    FROM unnest($1::text[]) AS r(room_id) \
-    CROSS JOIN LATERAL (( \
-        SELECT top.live_published_frame_id AS frame_id, top.live_published_sn AS sn \
-        FROM ( \
-            SELECT point.event_id, point.live_published_frame_id, point.live_published_sn \
-            FROM event_points AS point \
-            WHERE point.room_id = r.room_id AND point.live_published_sn IS NOT NULL \
-              AND point.live_published_sn <= $2 \
-            ORDER BY point.live_published_sn DESC LIMIT 1 \
-        ) AS top \
-        JOIN events AS event ON event.id = top.event_id AND event.room_id = r.room_id \
-        WHERE top.live_published_frame_id IS NOT NULL \
-          AND NOT event.is_outlier AND NOT event.soft_failed AND NOT event.is_rejected \
-          AND event.stream_ordering >= 0 \
-    ) UNION ALL ( \
-        SELECT point.live_published_frame_id, point.live_published_sn \
-        FROM event_points AS point \
-        JOIN events AS event ON event.id = point.event_id AND event.room_id = point.room_id \
-        WHERE point.room_id = r.room_id AND point.live_published_sn IS NOT NULL \
-          AND point.live_published_frame_id IS NOT NULL AND point.live_published_sn <= $2 \
-          AND NOT event.is_outlier AND NOT event.soft_failed AND NOT event.is_rejected \
-          AND event.stream_ordering >= 0 \
-        ORDER BY point.live_published_sn DESC LIMIT 1 \
-    ) LIMIT 1) AS p";
-
 async fn captured_sync_frames(
     rooms: &[OwnedRoomId],
     until: Seqnum,
@@ -108,25 +76,76 @@ async fn captured_sync_frames(
         #[diesel(sql_type = BigInt)]
         sn: Seqnum,
     }
+
     let mut frames = HashMap::new();
     for chunk in rooms.chunks(256) {
-        let mut ids = chunk.iter().map(|room| room.as_str()).collect::<Vec<_>>();
-        ids.sort_unstable();
-        ids.dedup();
-        let rows = diesel::sql_query(CAPTURED_FRAMES_QUERY)
-            .bind::<Array<Text>, _>(ids)
-            .bind::<BigInt, _>(until)
-            .load::<Row>(&mut data::db())
-            .await?;
-        frames.extend(rows.into_iter().map(|row| {
-            (
+        let mut unique: Vec<&str> = chunk.iter().map(|r| r.as_str()).collect();
+        unique.sort_unstable();
+        unique.dedup();
+        // Fast branch reads only the newest publication per room via
+        // `(room_id, live_published_sn DESC)`. The UNION ALL fallback runs only
+        // when that newest publication was an outlier, soft-failed, rejected,
+        // or had negative stream_ordering.
+        let rows = diesel::sql_query(
+            "SELECT r.room_id, p.frame_id, p.sn
+             FROM unnest($1::text[]) AS r(room_id)
+             CROSS JOIN LATERAL (
+                 (
+                     SELECT candidate.frame_id, candidate.sn
+                     FROM (
+                         SELECT ep.live_published_frame_id AS frame_id,
+                                ep.live_published_sn AS sn,
+                                e.is_outlier,
+                                e.soft_failed,
+                                e.is_rejected,
+                                e.stream_ordering
+                         FROM event_points ep
+                         INNER JOIN events e
+                           ON e.id = ep.event_id AND e.room_id = ep.room_id
+                         WHERE ep.room_id = r.room_id
+                           AND ep.live_published_frame_id IS NOT NULL
+                           AND ep.live_published_sn <= $2
+                         ORDER BY ep.live_published_sn DESC
+                         LIMIT 1
+                     ) AS candidate
+                     WHERE NOT candidate.is_outlier
+                       AND NOT candidate.soft_failed
+                       AND NOT candidate.is_rejected
+                       AND candidate.stream_ordering >= 0
+                 )
+                 UNION ALL
+                 (
+                     SELECT ep.live_published_frame_id AS frame_id,
+                            ep.live_published_sn AS sn
+                     FROM event_points ep
+                     INNER JOIN events e
+                       ON e.id = ep.event_id AND e.room_id = ep.room_id
+                     WHERE ep.room_id = r.room_id
+                       AND ep.live_published_frame_id IS NOT NULL
+                       AND ep.live_published_sn <= $2
+                       AND NOT e.is_outlier
+                       AND NOT e.soft_failed
+                       AND NOT e.is_rejected
+                       AND e.stream_ordering >= 0
+                     ORDER BY ep.live_published_sn DESC
+                     LIMIT 1
+                 )
+                 LIMIT 1
+             ) AS p",
+        )
+        .bind::<Array<Text>, _>(&unique)
+        .bind::<BigInt, _>(until)
+        .load::<Row>(&mut data::db())
+        .await?;
+        for row in rows {
+            frames.insert(
                 row.room_id,
                 RoomPublication {
                     frame_id: row.frame_id,
                     sn: row.sn,
                 },
-            )
-        }));
+            );
+        }
     }
     Ok(frames)
 }
@@ -359,9 +378,6 @@ pub async fn sync_events(
     } else {
         None
     };
-    // Every push-summary change, including per-thread counts from late push
-    // actions and threaded receipts, advances the notification cursor. An
-    // unchanged room can therefore be skipped under unread_thread_notifications.
     let can_skip = incremental;
     let auxiliary_rooms = if can_skip {
         changed_auxiliary_rooms(
@@ -1006,39 +1022,48 @@ async fn load_joined_room_with_frames(
                 // Probably since = 0, we will do an initial sync
                 let (joined_member_count, invited_member_count, heroes) =
                     calculate_counts().await?;
-                // This state is applied before the returned timeline, not at
-                // the old sync cursor. A filtered/truncated timeline can start
-                // after our join, and an empty timeline needs the captured end
-                // state. Conversely, history before the join must not see
-                // future membership or other state changes ahead of time.
-                let state_frame_id = if full_state {
-                    current_frame_id
-                } else if let Some((_, first)) = timeline.events.first() {
-                    match state::get_pdu_before_frame_id(&first.event_id).await {
-                        Ok(frame) => frame,
-                        // Legacy non-state frames are also their before-state.
-                        Err(error) if error.is_not_found() && first.state_key.is_none() => {
-                            state::get_pdu_frame_id(&first.event_id).await?
+                let response_frame = if full_state {
+                    Some(current_frame_id)
+                } else if let Some((_, first_event)) = timeline.events.first() {
+                    // Live events can come from a concurrent DAG branch. Use the
+                    // resolved publication snapshot, not the branch's local state.
+                    if let Some(position) =
+                        timeline::publication::position(room_id, first_event.event_sn).await?
+                    {
+                        // At creation there is no earlier state. Preserve the
+                        // room-name echo for filtered timelines starting with a name.
+                        let inclusive = matches!(
+                            first_event.event_ty,
+                            TimelineEventType::RoomCreate | TimelineEventType::RoomName
+                        );
+                        let until = if inclusive {
+                            position
+                        } else {
+                            position.saturating_sub(1)
+                        };
+                        captured_sync_frames(&[room_id.to_owned()], until)
+                            .await?
+                            .remove(room_id)
+                            .map(|publication| publication.frame_id)
+                    } else {
+                        // Backfilled history has no live publication position.
+                        match state::get_pdu_before_frame_id(&first_event.event_id).await {
+                            Ok(frame) => Some(frame),
+                            Err(error) if error.is_not_found() => None,
+                            Err(error) => return Err(error),
                         }
-                        Err(error) if error.is_not_found() => {
-                            // Own membership remains visible for legacy state
-                            // events without a before-frame. Use the captured
-                            // publication boundary, never their mutable frame.
-                            let Some(position) =
-                                timeline::publication::position(room_id, first.event_sn).await?
-                            else {
-                                return Err(error);
-                            };
-                            captured_sync_frame(room_id, position.saturating_sub(1)).await?
-                        }
-                        Err(error) => return Err(error),
                     }
                 } else {
-                    current_frame_id
+                    Some(current_frame_id)
                 };
-                let current_state_ids = state::get_full_state_ids(state_frame_id).await?;
-                let field_ids: Vec<i64> = current_state_ids.keys().copied().collect();
-                let state_fields = state::get_fields(&field_ids).await?;
+                let (current_state_ids, state_fields) = if let Some(frame) = response_frame {
+                    let ids = state::get_full_state_ids(frame).await?;
+                    let field_ids: Vec<i64> = ids.keys().copied().collect();
+                    let fields = state::get_fields(&field_ids).await?;
+                    (ids, fields)
+                } else {
+                    (Default::default(), Default::default())
+                };
                 let mut state_events = Vec::new();
                 let mut lazy_loaded = HashSet::new();
 
@@ -1053,10 +1078,13 @@ async fn load_joined_room_with_frames(
                             .get(state_key_id)
                             .ok_or(diesel::result::Error::NotFound)?;
 
-                        // skip room name type is just for pass
-                        // TestSyncOmitsStateChangeOnFilteredEvents test
+                        // Retain the creation baseline and the room name even
+                        // when they also appear at the start of the timeline.
                         if timeline_pdu_ids.contains(event_id)
-                            && *event_ty != StateEventType::RoomName
+                            && !matches!(
+                                event_ty,
+                                StateEventType::RoomName | StateEventType::RoomCreate
+                            )
                         {
                             continue;
                         }
@@ -1142,7 +1170,7 @@ async fn load_joined_room_with_frames(
                     .await;
                 }
 
-                if state_frame_id == current_frame_id {
+                if response_frame == Some(current_frame_id) {
                     joined_users.extend(
                         joined_users_from_state_with_fields(
                             &current_state_ids,
@@ -1915,6 +1943,17 @@ pub(crate) async fn load_timeline(
     until_tk: Option<BatchToken>,
     filter: Option<&RoomEventFilter>,
 ) -> AppResult<TimelineData> {
+    load_timeline_with_ignored(user_id, room_id, since_tk, until_tk, filter, None).await
+}
+
+pub(crate) async fn load_timeline_with_ignored(
+    user_id: &UserId,
+    room_id: &RoomId,
+    since_tk: Option<BatchToken>,
+    until_tk: Option<BatchToken>,
+    filter: Option<&RoomEventFilter>,
+    ignored_users: Option<&std::collections::BTreeSet<OwnedUserId>>,
+) -> AppResult<TimelineData> {
     // Genuine backfill is ordered by topology, never by a negated receipt ID.
     // Keep historical sync prev_batch in the legacy t domain; q is messages-only.
     if since_tk.is_none() && timeline::publication::has_history(room_id).await? {
@@ -1941,34 +1980,37 @@ pub(crate) async fn load_timeline(
                 (until_tk, since_tk)
             };
 
-            timeline::stream::load_pdus_backward_captured(
+            timeline::stream::load_pdus_backward_captured_with_ignored(
                 Some(user_id),
                 room_id,
                 Some(max),
                 Some(min),
                 filter,
                 limit + 1,
+                ignored_users,
             )
             .await?
         } else {
-            timeline::stream::load_pdus_backward_captured(
+            timeline::stream::load_pdus_backward_captured_with_ignored(
                 Some(user_id),
                 room_id,
                 None,
                 Some(since_tk),
                 filter,
                 limit + 1,
+                ignored_users,
             )
             .await?
         }
     } else {
-        timeline::stream::load_pdus_backward_captured(
+        timeline::stream::load_pdus_backward_captured_with_ignored(
             Some(user_id),
             room_id,
             until_tk,
             None,
             filter,
             limit + 1,
+            ignored_users,
         )
         .await?
     };
@@ -2089,10 +2131,6 @@ async fn load_room_heroes(sender_id: &UserId, room_id: &RoomId) -> AppResult<Vec
     .await?;
     Ok(rows.into_iter().map(|row| row.user_id).collect())
 }
-
-#[cfg(test)]
-#[path = "sync_v3/invite_join_tests.rs"]
-mod invite_join_tests;
 
 #[cfg(test)]
 #[path = "sync_v3/member_presence_tests.rs"]
@@ -2442,6 +2480,202 @@ mod joined_room_failure_tests {
         assert!(retry.rooms.join.contains_key(&failed));
         assert_eq!(retry.rooms.join.len(), 2);
     }
+
+    #[tokio::test]
+    #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
+    async fn http_classic_invite_join_at_returned_timeline_boundary() {
+        use salvo::prelude::*;
+        use salvo::test::{ResponseExt, TestClient};
+        use serde_json::{Value, json};
+
+        crate::test_database::init();
+        crate::config::CONFIG.get_or_init(|| {
+            serde_json::from_value(json!({
+                "server_name": "syncv3state.example",
+                "db": {"url": "unused-test-config"},
+                "ip_range_denylist": [],
+            }))
+            .unwrap()
+        });
+        let service = Service::new(crate::routing::root());
+
+        let alice =
+            crate::core::UserId::parse(format!("@v3s_alice:{}", crate::config::server_name()))
+                .unwrap();
+        let bob = crate::core::UserId::parse(format!("@v3s_bob:{}", crate::config::server_name()))
+            .unwrap();
+        for (user, token) in [(&alice, "v3s-alice-tok"), (&bob, "v3s-bob-tok")] {
+            crate::data::user::create_user(&crate::data::user::NewDbUser {
+                id: user.clone(),
+                ty: None,
+                is_admin: false,
+                is_guest: false,
+                is_local: true,
+                localpart: user.localpart().to_owned(),
+                server_name: user.server_name().to_owned(),
+                appservice_id: None,
+                created_at: crate::core::UnixMillis::now(),
+            })
+            .await
+            .unwrap();
+            let dev: crate::core::OwnedDeviceId = "D".into();
+            crate::data::user::device::create_device(user, &dev, token, None, None)
+                .await
+                .unwrap();
+        }
+
+        // Alice creates a room with initial name and invites Bob.
+        let mut create_res = TestClient::post("http://localhost/_matrix/client/v3/createRoom")
+            .add_header("Authorization", "Bearer v3s-alice-tok", true)
+            .json(&json!({"name": "Initial Name", "preset": "private_chat"}))
+            .send(&service)
+            .await;
+        assert_eq!(create_res.status_code, Some(StatusCode::OK));
+        let room_id = create_res.take_json::<Value>().await.unwrap()["room_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let inv_res = TestClient::post(format!(
+            "http://localhost/_matrix/client/v3/rooms/{room_id}/invite"
+        ))
+        .add_header("Authorization", "Bearer v3s-alice-tok", true)
+        .json(&json!({"user_id": bob.as_str()}))
+        .send(&service)
+        .await;
+        assert_eq!(inv_res.status_code, Some(StatusCode::OK));
+
+        // Bob syncs while invited to capture pre-join `since`.
+        let mut pre_sync = TestClient::get("http://localhost/_matrix/client/v3/sync?timeout=0")
+            .add_header("Authorization", "Bearer v3s-bob-tok", true)
+            .send(&service)
+            .await;
+        assert_eq!(pre_sync.status_code, Some(StatusCode::OK));
+        let pre_body = pre_sync.take_json::<Value>().await.unwrap();
+        let pre_since = pre_body["next_batch"].as_str().unwrap().to_owned();
+        assert!(
+            pre_body["rooms"]["invite"].get(&room_id).is_some(),
+            "{pre_body}"
+        );
+
+        // Bob accepts the invite, then Alice sends a message and updates room name.
+        let join_res =
+            TestClient::post(format!("http://localhost/_matrix/client/v3/join/{room_id}"))
+                .add_header("Authorization", "Bearer v3s-bob-tok", true)
+                .json(&json!({}))
+                .send(&service)
+                .await;
+        assert_eq!(join_res.status_code, Some(StatusCode::OK));
+
+        let msg_res = TestClient::put(format!(
+            "http://localhost/_matrix/client/v3/rooms/{room_id}/send/m.room.message/v3s-msg-1"
+        ))
+        .add_header("Authorization", "Bearer v3s-alice-tok", true)
+        .json(&json!({"msgtype": "m.text", "body": "after join"}))
+        .send(&service)
+        .await;
+        assert_eq!(msg_res.status_code, Some(StatusCode::OK));
+
+        let name_res = TestClient::put(format!(
+            "http://localhost/_matrix/client/v3/rooms/{room_id}/state/m.room.name/"
+        ))
+        .add_header("Authorization", "Bearer v3s-alice-tok", true)
+        .json(&json!({"name": "Renamed After Join"}))
+        .send(&service)
+        .await;
+        assert_eq!(name_res.status_code, Some(StatusCode::OK));
+
+        // Case 1: Incremental sync from pre_since with timeline limit=0 must return Bob's join
+        // state.
+        let filter_limit0 =
+            serde_json::to_string(&json!({"room": {"timeline": {"limit": 0}}})).unwrap();
+        let mut inc0 = TestClient::get("http://localhost/_matrix/client/v3/sync")
+            .query("since", &pre_since)
+            .query("timeout", "0")
+            .query("filter", &filter_limit0)
+            .add_header("Authorization", "Bearer v3s-bob-tok", true)
+            .send(&service)
+            .await;
+        assert_eq!(inc0.status_code, Some(StatusCode::OK));
+        let inc0_body = inc0.take_json::<Value>().await.unwrap();
+        let state0 = inc0_body["rooms"]["join"][&room_id]["state"]["events"]
+            .as_array()
+            .unwrap();
+        assert!(
+            state0.iter().any(|ev| ev["type"] == "m.room.member"
+                && ev["state_key"] == bob.as_str()
+                && ev["content"]["membership"] == "join"),
+            "incremental sync after invite join with limit=0 must include join membership in state: {inc0_body}"
+        );
+
+        // Case 2: Incremental sync from pre_since filtering only m.room.message must include join
+        // membership in state.
+        let filter_msg = serde_json::to_string(&json!({
+            "room": {"timeline": {"types": ["m.room.message"]}}
+        }))
+        .unwrap();
+        let mut inc_msg = TestClient::get("http://localhost/_matrix/client/v3/sync")
+            .query("since", &pre_since)
+            .query("timeout", "0")
+            .query("filter", &filter_msg)
+            .add_header("Authorization", "Bearer v3s-bob-tok", true)
+            .send(&service)
+            .await;
+        assert_eq!(inc_msg.status_code, Some(StatusCode::OK));
+        let inc_msg_body = inc_msg.take_json::<Value>().await.unwrap();
+        let state_msg = inc_msg_body["rooms"]["join"][&room_id]["state"]["events"]
+            .as_array()
+            .unwrap();
+        assert!(
+            state_msg.iter().any(|ev| ev["type"] == "m.room.member"
+                && ev["state_key"] == bob.as_str()
+                && ev["content"]["membership"] == "join"),
+            "incremental sync after invite join with message-only filter must include join membership in state: {inc_msg_body}"
+        );
+
+        // Case 3: Initial sync with limit=0 must NOT return an empty state block.
+        let mut init0 = TestClient::get("http://localhost/_matrix/client/v3/sync")
+            .query("timeout", "0")
+            .query("filter", &filter_limit0)
+            .add_header("Authorization", "Bearer v3s-bob-tok", true)
+            .send(&service)
+            .await;
+        assert_eq!(init0.status_code, Some(StatusCode::OK));
+        let init0_body = init0.take_json::<Value>().await.unwrap();
+        let init_state0 = init0_body["rooms"]["join"][&room_id]["state"]["events"]
+            .as_array()
+            .unwrap();
+        assert!(
+            init_state0.iter().any(|ev| ev["type"] == "m.room.create"),
+            "initial sync with limit=0 must include room state: {init0_body}"
+        );
+
+        // Case 4: Initial sync with timeline limit=2 (starts at the message, BEFORE
+        // m.room.name="Renamed After Join") must have state="Initial Name" in `state`, NOT the
+        // later "Renamed After Join".
+        let filter_limit2 =
+            serde_json::to_string(&json!({"room": {"timeline": {"limit": 2}}})).unwrap();
+        let mut init2 = TestClient::get("http://localhost/_matrix/client/v3/sync")
+            .query("timeout", "0")
+            .query("filter", &filter_limit2)
+            .add_header("Authorization", "Bearer v3s-bob-tok", true)
+            .send(&service)
+            .await;
+        assert_eq!(init2.status_code, Some(StatusCode::OK));
+        let init2_body = init2.take_json::<Value>().await.unwrap();
+        let init_state2 = init2_body["rooms"]["join"][&room_id]["state"]["events"]
+            .as_array()
+            .unwrap();
+        let name_in_state = init_state2
+            .iter()
+            .find(|ev| ev["type"] == "m.room.name")
+            .and_then(|ev| ev["content"]["name"].as_str());
+        assert_eq!(
+            name_in_state,
+            Some("Initial Name"),
+            "initial sync state block must reflect state before the first timeline event: {init2_body}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2450,9 +2684,6 @@ mod resource_review_tests;
 
 #[cfg(test)]
 mod activity_review_tests;
-
-#[cfg(test)]
-mod thread_notification_tests;
 
 #[cfg(test)]
 mod protocol_contract_tests;

@@ -1,5 +1,4 @@
-//! Idle known rooms are ruled out in one statement, and every change that a room entry
-//! reports still brings its room back.
+//! Sliding Sync batches idle-room membership reads and still delivers room changes.
 use salvo::prelude::*;
 use salvo::test::{RequestBuilder, ResponseExt, TestClient};
 use serde_json::{Value, json};
@@ -65,7 +64,7 @@ fn init() {
 
 #[test]
 #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL; run alone"]
-fn review_idle_known_rooms_are_skipped_and_changes_still_arrive() {
+fn review_sliding_sync_batches_idle_room_memberships() {
     std::thread::Builder::new()
         .stack_size(16 * 1024 * 1024)
         .spawn(|| {
@@ -122,8 +121,8 @@ async fn quiet_rooms() {
     let step = async |request: &Value, pos: &mut Option<String>| -> (Value, usize) {
         spy.reset();
         let body = sync(&service, request, pos.as_deref()).await;
-        let examined = spy
-            .snapshot()
+        let statements = spy.snapshot();
+        let examined = statements
             .iter()
             .filter(|sql| sql.contains(r#"ORDER BY "room_users"."id" DESC"#))
             .count();
@@ -243,6 +242,19 @@ async fn quiet_rooms() {
     });
     send(&rooms[1], "quiet-3").await;
     let (subscribed, examined) = step(&opened, &mut pos).await;
+    let membership_batches = spy
+        .snapshot()
+        .iter()
+        .filter(|sql| {
+            sql.contains(r#"SELECT DISTINCT ON ("room_users"."room_id")"#)
+                && sql.contains(r#""room_users"."state_data""#)
+                && sql.contains(r#"ORDER BY "room_users"."room_id", "room_users"."id" DESC"#)
+        })
+        .count();
+    assert_eq!(
+        membership_batches, 1,
+        "opening a subscription must batch membership reads"
+    );
     // A change also goes out with the response after the one that first carried it.
     let returned = rooms_in(&subscribed);
     assert!(

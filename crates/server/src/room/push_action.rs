@@ -45,7 +45,7 @@ async fn upsert_push_action_locked(
     user_id: &UserId,
     notify: bool,
     highlight: bool,
-) -> AppResult<bool> {
+) -> AppResult<()> {
     lock_summary(conn, user_id, room_id).await?;
     let action = NewDbEventPushAction {
         room_id: room_id.to_owned(),
@@ -115,7 +115,7 @@ async fn upsert_push_action_locked(
     .get_result::<AlreadyRead>(conn)
     .await?;
     if read.seen {
-        return Ok(false);
+        return Ok(());
     }
     let inserted = diesel::insert_into(event_push_actions::table)
         .values(&action)
@@ -125,7 +125,7 @@ async fn upsert_push_action_locked(
         .await
         .optional()?;
     if inserted.is_none() || (!notify && !highlight) {
-        return Ok(false);
+        return Ok(());
     }
     let conflict = if action.thread_id.is_some() {
         "(user_id, room_id, thread_id) WHERE thread_id IS NOT NULL"
@@ -149,10 +149,9 @@ async fn upsert_push_action_locked(
     .bind::<BigInt, _>(stream_ordering)
     .execute(conn)
     .await?;
-    // Actions are evaluated after the event's live publication, so a sync may
-    // already have delivered the event with the old counts.
-    publish_count_change(conn, user_id, room_id).await?;
-    Ok(true)
+    crate::data::room::receipt::publish_notification_change_with_conn(conn, user_id, room_id)
+        .await?;
+    Ok(())
 }
 
 #[tracing::instrument]
@@ -173,7 +172,7 @@ pub async fn upsert_push_action(
         .select((events::topological_ordering, events::stream_ordering))
         .first::<(i64, i64)>(&mut crate::data::db())
         .await?;
-    let changed = crate::data::db()
+    crate::data::db()
         .transaction::<_, AppError, _>(async |conn| {
             upsert_push_action_locked(
                 conn,
@@ -189,11 +188,7 @@ pub async fn upsert_push_action(
             )
             .await
         })
-        .await?;
-    if changed {
-        crate::data::sync_watch::notify();
-    }
-    Ok(())
+        .await
 }
 
 /// Batch-persist push actions and summary increments for all eligible room recipients
@@ -220,13 +215,11 @@ pub async fn upsert_push_actions_batch(
     let mut ordered = entries.to_vec();
     ordered.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut changed = false;
     for chunk in ordered.chunks(128) {
-        changed |= crate::data::db()
+        crate::data::db()
             .transaction::<_, AppError, _>(async |conn| {
-                let mut changed = false;
                 for (user_id, notify, highlight) in chunk {
-                    changed |= upsert_push_action_locked(
+                    upsert_push_action_locked(
                         conn,
                         room_id,
                         event_id,
@@ -240,12 +233,9 @@ pub async fn upsert_push_actions_batch(
                     )
                     .await?;
                 }
-                Ok(changed)
+                Ok(())
             })
             .await?;
-    }
-    if changed {
-        crate::data::sync_watch::notify();
     }
     Ok(())
 }
@@ -316,7 +306,8 @@ pub async fn remove_actions_for_event_with_conn(
         .execute(conn)
         .await?;
         refresh_locked(conn, &user_id, room_id).await?;
-        publish_count_change(conn, &user_id, room_id).await?;
+        crate::data::room::receipt::publish_notification_change_with_conn(conn, &user_id, room_id)
+            .await?;
     }
 
     Ok(())
@@ -327,21 +318,7 @@ pub async fn remove_actions_for_event(room_id: &RoomId, event_id: &EventId) -> A
         .transaction::<_, AppError, _>(async |conn| {
             remove_actions_for_event_with_conn(conn, room_id, event_id).await
         })
-        .await?;
-    crate::data::sync_watch::notify();
-    Ok(())
-}
-
-/// Count changes without a receipt publication advance the notification
-/// cursor, so incremental sync cannot skip a room whose counts changed.
-async fn publish_count_change(
-    conn: &mut AsyncPgConnection,
-    user_id: &UserId,
-    room_id: &RoomId,
-) -> AppResult<()> {
-    crate::data::room::receipt::publish_notification_change_with_conn(conn, user_id, room_id)
-        .await?;
-    Ok(())
+        .await
 }
 
 /// Clear exactly the receipt's scope and rebuild its summaries in the same
@@ -428,11 +405,13 @@ pub async fn remove_actions_for_room(user_id: &UserId, room_id: &RoomId) -> AppR
             .execute(conn)
             .await?;
             refresh_locked(conn, user_id, room_id).await?;
-            publish_count_change(conn, user_id, room_id).await
+            crate::data::room::receipt::publish_notification_change_with_conn(
+                conn, user_id, room_id,
+            )
+            .await?;
+            Ok(())
         })
-        .await?;
-    crate::data::sync_watch::notify();
-    Ok(())
+        .await
 }
 
 pub async fn refresh_notify_summary(user_id: &UserId, room_id: &RoomId) -> AppResult<()> {
@@ -440,11 +419,13 @@ pub async fn refresh_notify_summary(user_id: &UserId, room_id: &RoomId) -> AppRe
         .transaction::<_, AppError, _>(async |conn| {
             lock_summary(conn, user_id, room_id).await?;
             refresh_locked(conn, user_id, room_id).await?;
-            publish_count_change(conn, user_id, room_id).await
+            crate::data::room::receipt::publish_notification_change_with_conn(
+                conn, user_id, room_id,
+            )
+            .await?;
+            Ok(())
         })
-        .await?;
-    crate::data::sync_watch::notify();
-    Ok(())
+        .await
 }
 
 async fn refresh_locked(

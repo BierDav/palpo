@@ -17,6 +17,10 @@ pub struct DbConfig {
     pub connection_timeout: u64,
     /// PostgreSQL statement timeout in milliseconds.
     pub statement_timeout: u64,
+    /// Idle duration in milliseconds before a recycled connection runs a `SELECT 1`
+    /// health probe. Recently used connections skip the probe only when query
+    /// tracking reports no failures. Set to `0` to verify every checkout.
+    pub recycle_verify_idle_ms: u64,
     /// Require TLS for both pools.
     pub enforce_tls: bool,
     /// Commit with `synchronous_commit = local` and wait for synchronous
@@ -34,6 +38,7 @@ impl Default for DbConfig {
             tcp_timeout: 10_000,
             connection_timeout: 30_000,
             statement_timeout: 30_000,
+            recycle_verify_idle_ms: 5_000,
             enforce_tls: false,
             defer_replication_wait: false,
         }

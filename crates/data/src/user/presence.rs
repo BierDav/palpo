@@ -151,11 +151,6 @@ pub async fn lock_presence_stream(conn: &mut AsyncPgConnection) -> DataResult<()
     Ok(())
 }
 
-/// [`lock_presence_stream_shared`] for [`crate::stream_lock::locked_stream_sn`].
-pub fn presence_stream_shared_lock() -> crate::stream_lock::StreamLock {
-    crate::stream_lock::StreamLock::Shared(PRESENCE_STREAM_LOCK)
-}
-
 /// Shared form of [`lock_presence_stream`] for readers taking a cursor snapshot.
 ///
 /// Public so the server's `/sync` snapshot can hold it together with its other stream
@@ -174,20 +169,18 @@ pub async fn lock_presence_stream_shared(conn: &mut AsyncPgConnection) -> DataRe
 pub async fn curr_sn_after_presence_writes(
     device: Option<(&UserId, &DeviceId)>,
 ) -> DataResult<i64> {
-    use crate::stream_lock::locked_stream_sn;
-
-    let mut locks = vec![
-        presence_stream_shared_lock(),
-        crate::room::typing::typing_stream_shared_lock(),
-    ];
+    let mut locks = Vec::with_capacity(6);
+    locks.push(crate::stream_lock::presence_shared());
+    locks.push(crate::stream_lock::typing_shared());
     if let Some((user, device)) = device {
-        locks.extend(super::device::inbox_stream_locks(user, device));
+        locks.push(crate::stream_lock::inbox_batch_shared());
+        locks.push(crate::stream_lock::inbox_exclusive(user, device));
     }
-    locks.push(super::key::key_change_snapshot_lock());
+    locks.push(crate::stream_lock::key_change_snapshot());
     if let Some((user, _)) = device {
-        locks.push(super::account_data_snapshot_lock(user));
+        locks.push(crate::stream_lock::account_data_snapshot(user));
     }
-    locked_stream_sn(&locks).await
+    crate::stream_lock::locked_stream_sn(&locks).await
 }
 
 /// Change only the position, preserving concurrently updated status and timestamps.

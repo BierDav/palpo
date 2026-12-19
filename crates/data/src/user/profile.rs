@@ -58,11 +58,6 @@ async fn lock_profile_stream(conn: &mut AsyncPgConnection) -> horme::Result<()> 
     Ok(())
 }
 
-/// [`lock_profile_stream_shared`] for [`crate::stream_lock::locked_stream_sn`].
-pub fn profile_stream_shared_lock() -> crate::stream_lock::StreamLock {
-    crate::stream_lock::StreamLock::Shared(PROFILE_STREAM_LOCK_ID)
-}
-
 /// Fence profile publication while capturing a multi-stream sync position.
 pub async fn lock_profile_stream_shared(conn: &mut AsyncPgConnection) -> horme::Result<()> {
     diesel::sql_query("SELECT pg_advisory_xact_lock_shared($1)")
@@ -86,16 +81,15 @@ pub async fn curr_sn_after_presence_profile_and_inbox_writes(
     user_id: &UserId,
     device_id: &DeviceId,
 ) -> DataResult<Seqnum> {
-    // Readers may run together, but an exclusive profile writer cannot publish a
-    // stream position until its profile row and change row have both committed.
-    let mut locks = vec![
-        super::presence::presence_stream_shared_lock(),
-        crate::room::typing::typing_stream_shared_lock(),
-        profile_stream_shared_lock(),
+    let locks = [
+        crate::stream_lock::presence_shared(),
+        crate::stream_lock::typing_shared(),
+        crate::stream_lock::profile_shared(),
+        crate::stream_lock::inbox_batch_shared(),
+        crate::stream_lock::inbox_exclusive(user_id, device_id),
+        crate::stream_lock::key_change_snapshot(),
+        crate::stream_lock::account_data_snapshot(user_id),
     ];
-    locks.extend(super::device::inbox_stream_locks(user_id, device_id));
-    locks.push(super::key::key_change_snapshot_lock());
-    locks.push(super::account_data_snapshot_lock(user_id));
     crate::stream_lock::locked_stream_sn(&locks).await
 }
 

@@ -1565,8 +1565,8 @@ pub async fn oidc_callback(req: &mut Request, res: &mut Response) -> AppResult<(
     let needs_profile = crate::data::user::get_profile(&parsed_user_id, None)
         .await?
         .is_none();
-    let may_create_profile =
-        oidc_config.allow_registration || crate::data::user::user_exists(&parsed_user_id).await?;
+    let may_create_profile = config.registration_policy().oidc_enabled()
+        || crate::data::user::user_exists(&parsed_user_id).await?;
     let avatar_url = if needs_profile && may_create_profile {
         match generate_avatar_url(&user_info, provider_config).await {
             Ok(avatar_url) => avatar_url,
@@ -1584,7 +1584,7 @@ pub async fn oidc_callback(req: &mut Request, res: &mut Response) -> AppResult<(
         &matrix_user_id,
         &display_name,
         avatar_url,
-        oidc_config,
+        config.registration_policy().oidc_enabled(),
         &provider_info.issuer,
         &user_info.sub,
     )
@@ -2294,7 +2294,7 @@ async fn create_or_get_user(
     user_id: &str,
     display_name: &str,
     avatar_url: Option<OwnedMxcUri>,
-    oidc_config: &crate::config::OidcConfig,
+    allow_registration: bool,
     issuer: &str,
     subject: &str,
 ) -> AppResult<DbUser> {
@@ -2320,7 +2320,7 @@ async fn create_or_get_user(
         created_at: UnixMillis::now(),
     };
 
-    connect()
+    let user = connect()
         .transaction::<_, AppError, _>(async move |conn| {
             // Serialize the exact identity, including case-sensitive subject bytes.
             // The unique constraint remains the final cross-instance fence.
@@ -2344,7 +2344,7 @@ async fn create_or_get_user(
                     .first::<DbUser>(conn)
                     .await?
             } else {
-                if !oidc_config.allow_registration {
+                if !allow_registration {
                     return Err(MatrixError::forbidden(
                         "OIDC identity is not linked to an account",
                         None,
@@ -2415,7 +2415,9 @@ async fn create_or_get_user(
             tracing::info!("Successfully initialized Matrix user: {}", user_id);
             Ok(user)
         })
-        .await
+        .await?;
+    crate::data::user::invalidate_user(&user.id);
+    Ok(user)
 }
 
 /// **Matrix Device and Access Token Creation**
@@ -2457,6 +2459,8 @@ async fn create_access_token_for_user(user: &DbUser, device_id: &str) -> AppResu
         .await
         .map_err(|e| MatrixError::unknown(format!("Failed to create/update device: {}", e)))?;
 
+    crate::data::user::advance_auth_generation();
+
     // Generate cryptographically secure access token
     let access_token = generate_random_string(64);
 
@@ -2478,6 +2482,7 @@ async fn create_access_token_for_user(user: &DbUser, device_id: &str) -> AppResu
         .await
         .map_err(|e| MatrixError::unknown(format!("Failed to create access token: {}", e)))?;
 
+    crate::data::user::advance_auth_generation();
     Ok(access_token)
 }
 
@@ -2555,7 +2560,7 @@ mod tests {
             native_id.as_str(),
             "External",
             None,
-            &cfg,
+            cfg.allow_registration,
             "https://one.example",
             "native-subject",
         )
@@ -2563,15 +2568,36 @@ mod tests {
         .unwrap();
         assert_ne!(native_id, external.id);
 
-        let a = create_or_get_user(candidate, "Alice", None, &cfg, "https://one.example", "a:b")
-            .await
-            .unwrap();
-        let b = create_or_get_user(candidate, "Bob", None, &cfg, "https://two.example", "a:b")
-            .await
-            .unwrap();
-        let c = create_or_get_user(candidate, "Carol", None, &cfg, "https://one.example", "ab")
-            .await
-            .unwrap();
+        let a = create_or_get_user(
+            candidate,
+            "Alice",
+            None,
+            cfg.allow_registration,
+            "https://one.example",
+            "a:b",
+        )
+        .await
+        .unwrap();
+        let b = create_or_get_user(
+            candidate,
+            "Bob",
+            None,
+            cfg.allow_registration,
+            "https://two.example",
+            "a:b",
+        )
+        .await
+        .unwrap();
+        let c = create_or_get_user(
+            candidate,
+            "Carol",
+            None,
+            cfg.allow_registration,
+            "https://one.example",
+            "ab",
+        )
+        .await
+        .unwrap();
         assert_ne!(a.id, b.id);
         assert_ne!(a.id, c.id);
         // A rename must preserve the exact bound identity and account.
@@ -2579,7 +2605,7 @@ mod tests {
             "@new_name:security.example",
             "Renamed",
             None,
-            &cfg,
+            cfg.allow_registration,
             "https://one.example",
             "a:b",
         )
@@ -2609,7 +2635,7 @@ mod tests {
                 candidate,
                 "Unlinked",
                 None,
-                &closed,
+                closed.allow_registration,
                 "https://three.example",
                 "a:b"
             )
@@ -3190,7 +3216,7 @@ mod tests {
             &user_id,
             "Mapped Name",
             Some(avatar_url.clone()),
-            &oidc_config,
+            oidc_config.allow_registration,
             "https://profile.example",
             "profile-subject",
         )
@@ -3210,7 +3236,7 @@ mod tests {
             &user_id,
             "Provider Changed",
             None,
-            &oidc_config,
+            oidc_config.allow_registration,
             "https://profile.example",
             "profile-subject",
         )

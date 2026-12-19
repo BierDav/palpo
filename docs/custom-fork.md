@@ -203,3 +203,26 @@ conflicts. Its regression test stays and now checks upstream's code, allowing
 three statements for a repeated or key-only window. The two paragraphs above
 about device-list tracking and appservice authorization describe the removed
 fork code.
+
+## Upstream v0.7.0 sync
+
+The fork merged upstream main at `693cd50a`. Upstream now supplies room
+tags (#817), to-device acknowledgements (#818), sliding room-list growth
+(#819), Classic Sync invite state (#820), Classic Sync notification cursors
+and quiet-room filtering (#821), stream snapshots (#825), pool verification
+(#827 and #830), and batched Sliding Sync work and scoped wakeups (#829
+and #833). Those implementations replace the corresponding fork code above.
+The fork still batches current membership reads across selected rooms so
+opening a subscription does not add one database round trip per idle room.
+
+The stream-snapshot migration accepts both lock-mode encodings so existing
+fork instances can continue to capture sync cursors during an upgrade.
+Rolling the migration back restores the original fork function.
+
+The remaining behavior changes are tracked upstream in
+[#836](https://github.com/palpo-im/palpo/issues/836) (S3 signing),
+[#837](https://github.com/palpo-im/palpo/issues/837) (Sliding Sync unread counts),
+[#838](https://github.com/palpo-im/palpo/issues/838) (missing join history),
+[#839](https://github.com/palpo-im/palpo/issues/839) (media coordination),
+[#840](https://github.com/palpo-im/palpo/issues/840) (URL-less appservices), and
+[#841](https://github.com/palpo-im/palpo/issues/841) (deferred replication waits).

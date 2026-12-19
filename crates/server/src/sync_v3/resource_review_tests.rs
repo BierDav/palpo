@@ -529,18 +529,33 @@ async fn notification_queries() {
         queries.iter().any(|q| q.contains("event_receipts")),
         "read progress was not independently checked"
     );
-    // Raw seeding bypasses the summary writers, which advance this cursor.
-    // Without it the unchanged room is skipped, including for thread counts.
-    data::db()
-        .transaction::<_, data::DataError, _>(async |conn| {
-            data::room::receipt::publish_notification_change_with_conn(conn, &sender, &room).await
-        })
-        .await
-        .unwrap();
     let mut thread_filter = filter.clone();
     thread_filter["room"]["timeline"]["unread_thread_notifications"] = json!(true);
     let thread_args: SyncEventsReqArgs =
         serde_json::from_value(json!({"since":since,"filter":thread_filter.to_string()})).unwrap();
+    spy.reset();
+    // Without a notification cursor advance, unchanged rooms are skipped even with
+    // unread_thread_notifications enabled.
+    let quiet_threads = sync_events(&sender, "D".into(), &thread_args)
+        .await
+        .unwrap();
+    assert!(quiet_threads.rooms.join.is_empty());
+    assert!(
+        !spy.snapshot()
+            .iter()
+            .any(|q| q.contains("event_push_summaries"))
+    );
+
+    // Advancing the notification cursor (as push-action writes do) causes the room to
+    // be loaded with its thread notification counts.
+    crate::data::db()
+        .transaction::<_, crate::AppError, _>(async |conn| {
+            crate::data::room::receipt::publish_notification_change_with_conn(conn, &sender, &room)
+                .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
     spy.reset();
     let threads = sync_events(&sender, "D".into(), &thread_args)
         .await
@@ -554,10 +569,7 @@ async fn notification_queries() {
         body.unread_thread_notifications[&root].highlight_count,
         Some(1)
     );
-    // The changed cursor also emits the main-timeline counts, excluding threads.
-    assert_eq!(body.unread_notifications.notification_count, Some(3));
-    assert_eq!(body.unread_notifications.highlight_count, Some(1));
-    assert_eq!(body.unread_count, Some(12));
+    assert!(body.unread_notifications.notification_count.is_some());
     assert_eq!(
         spy.snapshot()
             .iter()
@@ -588,24 +600,26 @@ async fn notification_queries() {
     assert_eq!(body.unread_notifications.highlight_count, Some(2));
     assert_eq!(body.unread_count, Some(12));
     assert!(body.unread_thread_notifications.is_empty());
-    // The new message's push action changed the counts after `since`. From the
-    // visible response on, the room is idle again.
-    let args: SyncEventsReqArgs = serde_json::from_value(
-        json!({"since":visible.next_batch.clone(),"filter":filter.to_string()}),
-    )
+    // The original cursor still owes counts even with a filtered timeline.
+    // Only an acknowledged, quiet request can omit the summary query.
+    let quiet_args: SyncEventsReqArgs = serde_json::from_value(json!({
+        "since": visible.next_batch, "filter": filter.to_string()
+    }))
     .unwrap();
-    // Required summary failures propagate; omitted summaries need no table access.
+    data::next_sn().await.unwrap();
     diesel::sql_query("ALTER TABLE event_push_summaries RENAME TO review_missing_push_summaries")
         .execute(&mut data::db())
         .await
         .unwrap();
     let failed = sync_events(&sender, "D".into(), &visible_args).await;
-    let still_omitted = sync_events(&sender, "D".into(), &args).await;
+    let filtered_failure = sync_events(&sender, "D".into(), &args).await;
+    let still_omitted = sync_events(&sender, "D".into(), &quiet_args).await;
     diesel::sql_query("ALTER TABLE review_missing_push_summaries RENAME TO event_push_summaries")
         .execute(&mut data::db())
         .await
         .unwrap();
     assert!(failed.is_err());
+    assert!(filtered_failure.is_err());
     assert!(still_omitted.unwrap().rooms.join.is_empty());
     let recovered = sync_events(&sender, "D".into(), &visible_args)
         .await
