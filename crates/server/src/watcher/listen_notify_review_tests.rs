@@ -11,13 +11,14 @@ use serde_json::{Value, json};
 use super::*;
 use crate::core::UnixMillis;
 
-const EXPECTED_TRIGGER_TABLES: [&str; 14] = [
+const EXPECTED_TRIGGER_TABLES: [&str; 15] = [
     "device_inboxes",
     "e2e_fallback_keys",
     "e2e_key_change_history",
     "e2e_one_time_keys",
     "event_points",
     "event_receipts",
+    "event_receipts_notification_cursors",
     "event_stickies",
     "room_invite_admissions",
     "room_typings",
@@ -58,6 +59,81 @@ fn review_listen_notify_wakeup_state_batching_and_sharded_caches() {
         .unwrap();
 }
 
+async fn verify_scoped_poll(writer: &mut diesel_async::AsyncPgConnection) {
+    let user = UserId::parse("@scope:pr18.example").unwrap();
+    let marker_user = UserId::parse("@barrier:pr18.example").unwrap();
+    let marker = Subscription::new(&marker_user, &[], false);
+    writer.batch_execute("BEGIN;
+        INSERT INTO room_users (event_id,event_sn,room_id,user_id,user_server_id,sender_id,membership,created_at)
+        VALUES ('$scoped-member',1,'!target:pr18.example','@scope:pr18.example','pr18.example','@scope:pr18.example','join',0);
+        SELECT pg_notify('palpo_sync_wakeup','@barrier:pr18.example'); COMMIT;").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), marker.notify.notified())
+        .await
+        .unwrap();
+
+    let baseline = load_watch_snapshot(&user, "D".into(), false).await.unwrap();
+    let spy = crate::test_database::sql_spy::SqlSpy::install().await;
+    let poll =
+        tokio::spawn(async move { watch_from(&user, "D".into(), false, None, baseline).await });
+    let probes = || {
+        spy.snapshot()
+            .iter()
+            .filter(|sql| sql.contains("WITH joined_rooms AS"))
+            .count()
+    };
+    let wait_for_probe = |n| async move {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while probes() < n {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    wait_for_probe(1).await;
+    writer
+        .batch_execute(
+            "BEGIN;
+        INSERT INTO room_typings (room_id,user_id,timeout_at,occur_sn)
+        VALUES ('!other:pr18.example','@scope:pr18.example',100,1);
+        SELECT pg_notify('palpo_sync_wakeup','@barrier:pr18.example'); COMMIT;",
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), marker.notify.notified())
+        .await
+        .unwrap();
+    tokio::time::sleep(WAKEUP_COALESCE_WINDOW * 2).await;
+    assert_eq!(
+        probes(),
+        1,
+        "unrelated room activity reran the idle snapshot"
+    );
+
+    // Force the legacy global path into its 800ms spurious cooldown. A
+    // scoped commit must still interrupt it and return a verified update.
+    for n in 2..=4 {
+        notify_local_wakeup();
+        wait_for_probe(n).await;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    writer
+        .batch_execute(
+            "INSERT INTO room_typings (room_id,user_id,timeout_at,occur_sn)
+        VALUES ('!target:pr18.example','@scope:pr18.example',100,2)",
+        )
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(400), poll)
+            .await
+            .expect("watched room was delayed by the global cooldown")
+            .unwrap()
+            .unwrap()
+    );
+    spy.uninstall().await;
+}
+
 async fn run_review() {
     // 1. Verify CPU slot budget scaling and env override semantics.
     assert_eq!(crate::utils::cpu::compute_slot_budget(1, None), 2);
@@ -78,8 +154,8 @@ async fn run_review() {
         )
         .unwrap();
 
-    // 2. Verify palpo_sync_wakeup_notify triggers exist on all 14 watched tables and round-trip
-    //    cleanly across down.sql -> up.sql.
+    // 2. Verify changed-row triggers exist on all 15 watched tables and round-trip cleanly across
+    //    down.sql -> up.sql.
     #[derive(diesel::QueryableByName)]
     struct TriggerTableRow {
         #[diesel(sql_type = diesel::sql_types::Text)]
@@ -110,11 +186,22 @@ async fn run_review() {
         .collect();
     assert_eq!(query_triggers().await, expected_tables);
 
-    let down_sql = include_str!(
-        "../../../data/migrations/2026-12-08-000004_sync_wakeup_changed_rows/down.sql"
+    let down_sql = concat!(
+        include_str!("../../../data/migrations/2026-12-16-000001_scoped_sync_wakeup/down.sql"),
+        include_str!(
+            "../../../data/migrations/2026-12-14-000000_notify_notification_cursors/down.sql"
+        ),
+        include_str!(
+            "../../../data/migrations/2026-12-08-000004_sync_wakeup_changed_rows/down.sql"
+        ),
     );
-    let up_sql =
-        include_str!("../../../data/migrations/2026-12-08-000004_sync_wakeup_changed_rows/up.sql");
+    let up_sql = concat!(
+        include_str!("../../../data/migrations/2026-12-08-000004_sync_wakeup_changed_rows/up.sql"),
+        include_str!(
+            "../../../data/migrations/2026-12-14-000000_notify_notification_cursors/up.sql"
+        ),
+        include_str!("../../../data/migrations/2026-12-16-000001_scoped_sync_wakeup/up.sql"),
+    );
     crate::data::checkout()
         .await
         .unwrap()
@@ -123,7 +210,7 @@ async fn run_review() {
         .unwrap();
     assert!(
         query_triggers().await.is_empty(),
-        "down.sql must remove all palpo_sync_wakeup_notify triggers"
+        "down.sql must remove all changed-row triggers"
     );
     crate::data::checkout()
         .await
@@ -148,6 +235,7 @@ async fn run_review() {
         .unwrap()
         .batch_execute(
             "BEGIN; UPDATE room_typings SET timeout_at = 0 WHERE false;
+         UPDATE event_receipts_notification_cursors SET sn = 0 WHERE false;
          SELECT pg_notify('palpo_sync_wakeup', 'empty-update-marker'); COMMIT;",
         )
         .await
@@ -171,6 +259,8 @@ async fn run_review() {
     })
     .await
     .expect("PostgreSQL LISTEN/NOTIFY sync wakeup listener must become healthy");
+
+    verify_scoped_poll(&mut observer).await;
 
     // 3. Seed users & room.
     for name in ["alice", "bob", "carol", "dave", "eve"] {

@@ -23,10 +23,10 @@ pub mod appservice;
 pub mod media;
 pub mod misc;
 pub mod room;
+pub mod room_creation_policy;
 pub mod schema;
 pub mod sending;
 pub mod stream_lock;
-pub mod sync_watch;
 pub mod telemetry;
 pub mod user;
 
@@ -339,6 +339,7 @@ mod migration_tests {
             tcp_timeout: 0,
             connection_timeout: 0,
             statement_timeout: 0,
+            recycle_verify_idle_ms: 5_000,
             enforce_tls: false,
             defer_replication_wait: false,
         }

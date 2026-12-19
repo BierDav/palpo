@@ -160,7 +160,7 @@ pub async fn commit_to_device_transaction(
     inboxes: &[crate::user::device::NewDbDeviceInbox],
     outgoing: &[crate::sending::NewDbOutgoingRequest],
 ) -> DataResult<bool> {
-    let committed = connect()
+    connect()
         .transaction::<_, crate::DataError, _>(async |conn| {
             let inserted = diesel::insert_into(event_idempotents::table)
                 .values(receipt)
@@ -201,11 +201,7 @@ pub async fn commit_to_device_transaction(
             }
             Ok(true)
         })
-        .await?;
-    if committed && !inboxes.is_empty() {
-        crate::sync_watch::notify();
-    }
-    Ok(committed)
+        .await
 }
 
 /// Recover a published local event after a crash between timeline publication

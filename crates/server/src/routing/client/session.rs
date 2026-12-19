@@ -277,7 +277,7 @@ async fn login(
                 })?;
 
             if !data::user::user_exists(&user_id).await? {
-                if !jwt_conf.register_user {
+                if !conf.registration_policy().jwt_enabled() {
                     return Err(
                         MatrixError::not_found("user is not registered on this server.").into(),
                     );
@@ -301,6 +301,8 @@ async fn login(
                     .set(&new_user)
                     .get_result::<DbUser>(&mut crate::data::db())
                     .await?;
+
+                data::user::invalidate_user(&user.id);
 
                 // Set initial user profile
                 if let Err(e) = set_display_name(&user.id, user.id.localpart()).await {
