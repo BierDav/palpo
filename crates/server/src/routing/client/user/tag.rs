@@ -121,7 +121,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
-    async fn database_room_tags_use_user_routes_flat_body_and_auth() {
+    async fn http_room_tags_use_user_routes_flat_body_and_auth() {
         crate::test_database::init();
         crate::config::CONFIG.get_or_init(|| {
             serde_json::from_value(json!({

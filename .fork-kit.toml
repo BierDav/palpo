@@ -1,0 +1,85 @@
+# fork-kit (https://github.com/BierDav/fork-kit) keeps this fork merged with
+# upstream main through one sync pull request. See docs/custom-fork.md.
+# The sync runs centrally (BierDav/fork-kit, sync-forks.yml); this repository
+# holds no App key and runs only the guard (.github/workflows/fork-kit.yml).
+
+[upstream]
+url = "https://github.com/palpo-im/palpo.git"
+track = "branch:main"
+
+[fork]
+branch = "patched"
+
+[ledger]
+ignore = [".github/**", "docs/custom-fork.md", "Dockerfile.custom"]
+
+[[patch]]
+id = "sliding-sync-unread-counts"
+summary = "Deliver changed unread counts on sliding sync even with the receipts extension disabled"
+paths = ["crates/server/src/sync_v5.rs", "crates/server/src/routing/client/user.rs", "crates/server/src/routing/client/user/room_preferences_tests.rs"]
+tests = ["http_reading_old_events_clears_counts_without_new_timeline_events"]
+
+[[patch]]
+id = "sliding-sync-membership-batching"
+summary = "Batch current membership reads for rooms selected by Sliding Sync (palpo-im/palpo#842)"
+paths = ["crates/server/src/room/user.rs", "crates/server/src/sync_v5.rs", "crates/server/src/sync_v5/quiet_rooms_tests.rs"]
+tests = ["review_sliding_sync_batches_idle_room_memberships"]
+
+[[patch]]
+id = "device-lists-batching"
+summary = "Statement-count regression test for upstream's batched device-list tracking (palpo-im/palpo#748)"
+paths = ["crates/server/src/user/device_lists.rs", "crates/server/src/user/device_lists/batch_tests.rs"]
+tests = ["user::device_lists::batch_tests::review_device_lists_batch_rooms_and_pin_changed_and_left"]
+
+[[patch]]
+id = "state-lookup-caches"
+summary = "Statement-count regression test for upstream's immutable state lookup caches (palpo-im/palpo#806)"
+paths = ["crates/server/src/room.rs", "crates/server/src/room/state_lookup_cache_tests.rs"]
+tests = ["room::state_lookup_cache_tests::review_state_lookups_reuse_immutable_ids"]
+
+[[patch]]
+id = "deferred-replication-wait"
+summary = "db.defer_replication_wait: commit locally and wait for synchronous standbys once per mutating request and before outbound delivery"
+paths = [
+  "crates/data/src/config.rs",
+  "crates/data/src/lib.rs",
+  "crates/data/src/pool.rs",
+  "crates/data/src/pool/tests.rs",
+  "crates/server/src/hoops.rs",
+  "crates/server/src/routing.rs",
+  "crates/server/src/sending.rs",
+  "palpo-example.toml",
+]
+tests = ["deferred_replication_wait_commits_locally_until_a_barrier"]
+
+[[patch]]
+id = "regression-suite"
+summary = "The fork's HTTP and Complement regressions"
+paths = ["tests/custom_idle_sync.py", "tests/README.md", "tests/complement/patches/**"]
+
+[[patch]]
+id = "s3-media-signing"
+summary = "Enable OpenDAL's S3 request signing provider with default features disabled"
+paths = ["Cargo.lock", "crates/server/Cargo.toml", "crates/server/src/storage.rs"]
+tests = ["storage::tests::s3_media_download_can_be_signed"]
+
+[[patch]]
+id = "stream-lock-rolling-upgrade"
+summary = "Accept old fork lock modes while rolling out upstream's stream snapshot function"
+paths = ["crates/data/migrations/2026-11-30-000000_locked_stream_sn/**", "crates/data/migrations/2026-12-15-000000_locked_stream_sn/**"]
+
+[[patch]]
+id = "media-coordination"
+summary = "Release database media locks before object storage reads and writes (palpo-im/palpo#839)"
+paths = ["crates/data/migrations/2026-12-10-000001_media_fence_markers/**", "crates/data/src/media.rs", "crates/server/src/media.rs", "crates/server/src/media/coordination.rs", "crates/server/src/media/thumbnail.rs", "crates/server/src/media/upload.rs", "crates/server/src/routing/client/media.rs", "crates/server/src/routing/federation/media.rs"]
+
+[[patch]]
+id = "missing-join-history"
+summary = "Use the known join position when its historical state frame is missing (palpo-im/palpo#838)"
+paths = ["crates/server/src/room/user.rs"]
+tests = ["tests/custom_idle_sync.py"]
+
+[[patch]]
+id = "appservice-callback-url"
+summary = "Skip room event delivery to appservices without a callback URL (palpo-im/palpo#840)"
+paths = ["crates/server/src/room/timeline.rs"]

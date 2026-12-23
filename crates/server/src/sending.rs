@@ -828,6 +828,10 @@ async fn send_events_inner(
     batch_id: i64,
     origin_server_ts: UnixMillis,
 ) -> Result<Vec<OwnedEventId>, (OutgoingKind, AppError)> {
+    // A receiver must not see an event that a failover could still lose.
+    data::replication_barrier()
+        .await
+        .map_err(|e| (kind.clone(), e.into()))?;
     match &kind {
         OutgoingKind::Appservice(id) => {
             let mut pdu_jsons = Vec::new();

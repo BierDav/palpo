@@ -281,3 +281,57 @@ async fn cancelling_transaction_releases_locks_without_a_later_checkout() {
     .expect("the cancelled backend retained its transaction lock");
     transaction_id(&mut pool.db()).await.unwrap();
 }
+
+#[derive(diesel::QueryableByName)]
+struct SynchronousCommit {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    synchronous_commit: String,
+}
+
+#[derive(diesel::QueryableByName)]
+struct BarrierSetting {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    set_config: String,
+}
+
+async fn synchronous_commit(pool: &DieselPool) -> String {
+    diesel::sql_query("SHOW synchronous_commit")
+        .get_result::<SynchronousCommit>(&mut pool.db())
+        .await
+        .unwrap()
+        .synchronous_commit
+}
+
+// The barrier commits with the server's setting while every other commit on the
+// connection stays local; no standby is needed to observe either setting.
+#[tokio::test]
+#[ignore = "requires a dedicated PALPO_TEST_DATABASE_URL"]
+async fn deferred_replication_wait_commits_locally_until_a_barrier() {
+    let url = std::env::var("PALPO_TEST_DATABASE_URL").expect("set a dedicated test database URL");
+    let mut config: DbConfig = serde_json::from_value(serde_json::json!({
+        "url": url,
+        "pool_size": 2,
+        "connection_timeout": 2000,
+        "statement_timeout": 500,
+    }))
+    .unwrap();
+    let server_default =
+        synchronous_commit(&DieselPool::new(&url, &config, 1, "default").unwrap()).await;
+    assert_ne!(
+        server_default, "local",
+        "the test needs a non-local server default"
+    );
+
+    config.defer_replication_wait = true;
+    let pool = DieselPool::new(&url, &config, 1, "deferred").unwrap();
+    assert_eq!(synchronous_commit(&pool).await, "local");
+
+    let barrier = diesel::sql_query(crate::REPLICATION_BARRIER_SQL)
+        .get_result::<BarrierSetting>(&mut pool.db())
+        .await
+        .unwrap();
+    assert_eq!(barrier.set_config, server_default);
+    // The setting was local to the barrier's own transaction.
+    assert_eq!(synchronous_commit(&pool).await, "local");
+    assert_eq!(pool.status().available, 1);
+}

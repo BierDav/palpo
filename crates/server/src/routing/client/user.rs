@@ -59,3 +59,6 @@ pub(super) fn current_unstable_router() -> Router {
         .hoop(hoops::limit_rate)
         .get(room::get_mutual_rooms_unstable)
 }
+
+#[cfg(test)]
+mod room_preferences_tests;
