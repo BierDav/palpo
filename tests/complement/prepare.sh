@@ -11,6 +11,7 @@ prepare_complement() (
         public-rooms-pagination
         device-list-query-keys
         device-list-signed-keys
+        sync-filtered-room-name
         restricted-join-power-levels
     )
     revision="$(jq -er '.complement_revision' "$fixture/suite-baseline.json")"

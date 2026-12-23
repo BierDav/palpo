@@ -23,6 +23,10 @@ pub struct DbConfig {
     pub recycle_verify_idle_ms: u64,
     /// Require TLS for both pools.
     pub enforce_tls: bool,
+    /// Commit with `synchronous_commit = local` and wait for synchronous
+    /// standbys once per request and before outbound delivery, instead of on
+    /// every commit. See [`crate::replication_barrier`].
+    pub defer_replication_wait: bool,
 }
 
 impl Default for DbConfig {
@@ -36,6 +40,7 @@ impl Default for DbConfig {
             statement_timeout: 30_000,
             recycle_verify_idle_ms: 5_000,
             enforce_tls: false,
+            defer_replication_wait: false,
         }
     }
 }

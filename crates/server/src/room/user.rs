@@ -292,7 +292,13 @@ pub(crate) async fn join_sn_for_event(
         };
         // Only this member's before-state proves the joined period. Other
         // imported state fields can legitimately have unavailable history.
-        let layers = super::state::load_frame_info(frame_id).await?;
+        let layers = match super::state::load_frame_info(frame_id).await {
+            Ok(layers) => layers,
+            // A historical frame can be referenced before its delta is available.
+            // Like a missing member event, it cannot prove an earlier join.
+            Err(error) if error.is_not_found() => return Ok(event_sn),
+            Err(error) => return Err(error),
+        };
         let before = layers
             .last()
             .ok_or_else(|| AppError::internal("membership before-state has no layers"))?;
@@ -617,6 +623,42 @@ pub async fn current_membership(
             stripped_state,
         }),
     )
+}
+
+/// Read the latest membership in each selected room using bounded queries.
+pub(crate) async fn current_memberships(
+    user_id: &UserId,
+    room_ids: &[&RoomId],
+) -> AppResult<HashMap<OwnedRoomId, CurrentMembership>> {
+    let mut memberships = HashMap::with_capacity(room_ids.len());
+    for chunk in room_ids.chunks(512) {
+        let rows = room_users::table
+            .filter(room_users::user_id.eq(user_id))
+            .filter(room_users::room_id.eq_any(chunk))
+            .distinct_on(room_users::room_id)
+            .order_by((room_users::room_id, room_users::id.desc()))
+            .select((
+                room_users::room_id,
+                room_users::membership,
+                room_users::event_sn,
+                room_users::state_data,
+            ))
+            .load::<(OwnedRoomId, String, Seqnum, Option<JsonValue>)>(&mut crate::data::db())
+            .await?;
+        memberships.extend(rows.into_iter().map(
+            |(room_id, membership, event_sn, stripped_state)| {
+                (
+                    room_id,
+                    CurrentMembership {
+                        membership: membership.into(),
+                        event_sn,
+                        stripped_state,
+                    },
+                )
+            },
+        ));
+    }
+    Ok(memberships)
 }
 
 /// Returns an iterator over all rooms a user left.

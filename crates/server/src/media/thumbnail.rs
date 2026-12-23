@@ -1,8 +1,175 @@
+use std::collections::HashMap;
+use std::hash::Hash;
 use std::io::Cursor;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
+use bytes::Bytes;
 use image::imageops::FilterType;
 
+use crate::core::{OwnedServerName, ServerName, UnixMillis};
+use crate::data::media::NewDbThumbnail;
 use crate::{AppResult, MatrixError};
+
+/// A thumbnail rendered from a stored original, or the original itself when it
+/// cannot be thumbnailed.
+#[derive(Debug)]
+pub(crate) struct Generated {
+    pub thumbnail: Option<Bytes>,
+    pub original: Bytes,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct GenerationKey {
+    origin: OwnedServerName,
+    media_id: String,
+    width: u32,
+    height: u32,
+    crop: bool,
+    method: String,
+}
+
+static GENERATIONS: LazyLock<SingleFlight<GenerationKey, Arc<Generated>>> =
+    LazyLock::new(SingleFlight::default);
+
+/// Render a thumbnail of a stored original. Concurrent requests for the same
+/// thumbnail in this process share one read and one rendering. The result is
+/// cached in storage in the background, so the response does not wait for the
+/// storage write, and requests arriving meanwhile reuse the rendered bytes.
+pub(crate) async fn generate(
+    origin: &ServerName,
+    media_id: &str,
+    width: u32,
+    height: u32,
+    crop: bool,
+    method: String,
+) -> AppResult<Arc<Generated>> {
+    let key = GenerationKey {
+        origin: origin.to_owned(),
+        media_id: media_id.to_owned(),
+        width,
+        height,
+        crop,
+        method,
+    };
+    GENERATIONS
+        .run(key.clone(), async move |flight| {
+            let storage_key = super::media_storage_key(&key.origin, &key.media_id);
+            let (thumbnail, original) =
+                render_stored(&storage_key, key.width, key.height, crop).await?;
+            let generated = Arc::new(Generated {
+                thumbnail: thumbnail.map(Bytes::from),
+                original: Bytes::from(original),
+            });
+            if let Some(bytes) = generated.thumbnail.clone() {
+                let record = NewDbThumbnail {
+                    media_id: key.media_id.clone(),
+                    origin_server: key.origin.clone(),
+                    content_type: Some("image/png".to_owned()),
+                    disposition_type: None,
+                    file_size: bytes.len() as i64,
+                    width: key.width as i32,
+                    height: key.height as i32,
+                    resize_method: key.method.clone(),
+                    created_at: UnixMillis::now(),
+                };
+                // The flight stays joinable until the thumbnail is cached.
+                tokio::spawn(async move {
+                    let _flight = flight;
+                    if let Err(error) = super::publish_thumbnail(record, &bytes).await {
+                        tracing::warn!(%error, "failed to cache generated thumbnail");
+                    }
+                });
+            }
+            Ok(generated)
+        })
+        .await
+}
+
+/// Deduplicates concurrent work per key. The first caller runs the work; callers
+/// arriving while it runs, or while a `Flight` handle is alive, get its result.
+/// Errors are not shared: the next waiter runs the work itself.
+pub(crate) struct SingleFlight<K, V> {
+    flights: Arc<Mutex<HashMap<K, Weak<tokio::sync::OnceCell<V>>>>>,
+}
+
+impl<K, V> Default for SingleFlight<K, V> {
+    fn default() -> Self {
+        Self {
+            flights: Default::default(),
+        }
+    }
+}
+
+/// Keeps a flight's result joinable while held.
+pub(crate) struct Flight<K: Eq + Hash, V> {
+    key: K,
+    cell: Option<Arc<tokio::sync::OnceCell<V>>>,
+    flights: Arc<Mutex<HashMap<K, Weak<tokio::sync::OnceCell<V>>>>>,
+}
+
+impl<K: Clone + Eq + Hash, V> Clone for Flight<K, V> {
+    fn clone(&self) -> Self {
+        Self {
+            key: self.key.clone(),
+            cell: self.cell.clone(),
+            flights: self.flights.clone(),
+        }
+    }
+}
+
+impl<K: Eq + Hash, V> Drop for Flight<K, V> {
+    fn drop(&mut self) {
+        let mut flights = self.flights.lock().expect("single-flight map poisoned");
+        let Some(cell) = self.cell.take() else {
+            return;
+        };
+        let weak = Arc::downgrade(&cell);
+        // Every release happens under the map lock, so the last one sees zero.
+        drop(cell);
+        if weak.strong_count() == 0
+            && flights
+                .get(&self.key)
+                .is_some_and(|stored| Weak::ptr_eq(stored, &weak))
+        {
+            flights.remove(&self.key);
+        }
+    }
+}
+
+impl<K: Clone + Eq + Hash, V: Clone> SingleFlight<K, V> {
+    fn join(&self, key: K) -> Flight<K, V> {
+        let mut flights = self.flights.lock().expect("single-flight map poisoned");
+        let cell = match flights.get(&key).and_then(Weak::upgrade) {
+            Some(cell) => cell,
+            None => {
+                let cell = Arc::new(tokio::sync::OnceCell::new());
+                flights.insert(key.clone(), Arc::downgrade(&cell));
+                cell
+            }
+        };
+        Flight {
+            key,
+            cell: Some(cell),
+            flights: self.flights.clone(),
+        }
+    }
+
+    pub(crate) async fn run<F>(&self, key: K, work: F) -> AppResult<V>
+    where
+        F: AsyncFnOnce(Flight<K, V>) -> AppResult<V>,
+    {
+        let flight = self.join(key);
+        let cell = flight.cell.clone().expect("joined flight has a cell");
+        let handle = flight.clone();
+        let value = cell.get_or_try_init(async || work(handle).await).await?;
+        Ok(value.clone())
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.flights.lock().unwrap().len()
+    }
+}
 
 pub(crate) async fn render_stored(
     key: &str,
@@ -97,6 +264,85 @@ fn create_thumbnail(
         image::ImageFormat::Png,
     )?;
     Ok((Some(thumbnail_bytes), Vec::new()))
+}
+
+#[cfg(test)]
+mod single_flight_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn concurrent_requests_share_one_generation() {
+        let flights = Arc::new(SingleFlight::<u32, Arc<String>>::default());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let tasks = (0..16)
+            .map(|_| {
+                let (flights, runs) = (flights.clone(), runs.clone());
+                tokio::spawn(async move {
+                    flights
+                        .run(7, async |_flight| {
+                            runs.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            Ok(Arc::new("thumbnail".to_owned()))
+                        })
+                        .await
+                })
+            })
+            .collect::<Vec<_>>();
+        for task in tasks {
+            assert_eq!(*task.await.unwrap().unwrap(), "thumbnail");
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            flights.len(),
+            0,
+            "finished flights must not stay in the map"
+        );
+        // A later request after every holder finished generates again.
+        flights
+            .run(7, async |_flight| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::new("again".to_owned()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn retained_flight_serves_late_requests_and_errors_are_not_shared() {
+        let flights = SingleFlight::<u32, Arc<String>>::default();
+        let mut retained = None;
+        flights
+            .run(1, async |flight| {
+                retained = Some(flight);
+                Ok(Arc::new("cached".to_owned()))
+            })
+            .await
+            .unwrap();
+        // While the background cache write holds the flight, no new generation runs.
+        let late = flights
+            .run(1, async |_flight| panic!("generation must be shared"))
+            .await
+            .unwrap();
+        assert_eq!(*late, "cached");
+        drop(retained);
+        assert_eq!(flights.len(), 0);
+
+        let failed = flights
+            .run(2, async |_flight| {
+                Err(MatrixError::invalid_param("broken image").into())
+            })
+            .await;
+        assert!(failed.is_err());
+        let recovered = flights
+            .run(2, async |_flight| Ok(Arc::new("ok".to_owned())))
+            .await
+            .unwrap();
+        assert_eq!(*recovered, "ok");
+    }
 }
 
 #[cfg(test)]
