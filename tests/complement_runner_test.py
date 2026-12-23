@@ -92,8 +92,7 @@ class RunnerTest(unittest.TestCase):
             json.dumps({"complement_revision": revision})
         )
         names = ["registration-uiaa", "public-rooms-pagination", "device-list-query-keys",
-                 "device-list-signed-keys", "sync-filtered-room-name",
-                 "restricted-join-power-levels"]
+                 "device-list-signed-keys", "restricted-join-power-levels"]
         for i, name in enumerate(names):
             (self.root / f"fixture/patches/{name}.patch").write_bytes(
                 ("--- a/tests/csapi/example\n+++ b/tests/csapi/example\n"
@@ -105,7 +104,7 @@ class RunnerTest(unittest.TestCase):
             go() { :; }
             source fixture/prepare.sh
             prepare_local_complement "$1" evidence
-            test "$(cat "$COMPLEMENT_SRC/tests/csapi/example")" = 6
+            test "$(cat "$COMPLEMENT_SRC/tests/csapi/example")" = 5
             test -f "$COMPLEMENT_SRC/tests/csapi/public_rooms_pagination_test.go"
             grep -Fx "complement_patched_tree=$(git -C "$COMPLEMENT_SRC" write-tree)" evidence
         """

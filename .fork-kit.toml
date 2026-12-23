@@ -32,12 +32,6 @@ paths = ["crates/server/src/user/device_lists.rs", "crates/server/src/user/devic
 tests = ["user::device_lists::batch_tests::review_device_lists_batch_rooms_and_pin_changed_and_left"]
 
 [[patch]]
-id = "state-lookup-caches"
-summary = "Statement-count regression test for upstream's immutable state lookup caches (palpo-im/palpo#806)"
-paths = ["crates/server/src/room.rs", "crates/server/src/room/state_lookup_cache_tests.rs"]
-tests = ["room::state_lookup_cache_tests::review_state_lookups_reuse_immutable_ids"]
-
-[[patch]]
 id = "deferred-replication-wait"
 summary = "db.defer_replication_wait: commit locally and wait for synchronous standbys once per mutating request and before outbound delivery"
 paths = [
@@ -54,19 +48,14 @@ tests = ["deferred_replication_wait_commits_locally_until_a_barrier"]
 
 [[patch]]
 id = "regression-suite"
-summary = "The fork's HTTP and Complement regressions"
-paths = ["tests/custom_idle_sync.py", "tests/README.md", "tests/complement/patches/**"]
+summary = "The fork's HTTP regressions"
+paths = ["tests/custom_idle_sync.py", "tests/README.md"]
 
 [[patch]]
 id = "s3-media-signing"
 summary = "Enable OpenDAL's S3 request signing provider with default features disabled"
 paths = ["Cargo.lock", "crates/server/Cargo.toml", "crates/server/src/storage.rs"]
 tests = ["storage::tests::s3_media_download_can_be_signed"]
-
-[[patch]]
-id = "stream-lock-rolling-upgrade"
-summary = "Accept old fork lock modes while rolling out upstream's stream snapshot function"
-paths = ["crates/data/migrations/2026-11-30-000000_locked_stream_sn/**", "crates/data/migrations/2026-12-15-000000_locked_stream_sn/**"]
 
 [[patch]]
 id = "media-coordination"
