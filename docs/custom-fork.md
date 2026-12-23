@@ -215,10 +215,6 @@ and #833). Those implementations replace the corresponding fork code above.
 The fork still batches current membership reads across selected rooms so
 opening a subscription does not add one database round trip per idle room.
 
-The stream-snapshot migration accepts both lock-mode encodings so existing
-fork instances can continue to capture sync cursors during an upgrade.
-Rolling the migration back restores the original fork function.
-
 The remaining behavior changes are tracked upstream in
 [#836](https://github.com/palpo-im/palpo/issues/836) (S3 signing),
 [#837](https://github.com/palpo-im/palpo/issues/837) (Sliding Sync unread counts),
@@ -226,3 +222,38 @@ The remaining behavior changes are tracked upstream in
 [#839](https://github.com/palpo-im/palpo/issues/839) (media coordination),
 [#840](https://github.com/palpo-im/palpo/issues/840) (URL-less appservices), and
 [#841](https://github.com/palpo-im/palpo/issues/841) (deferred replication waits).
+
+## 2026-12-23 sync
+
+The fork merged upstream main at `18d8e9ed` (#843 to #859). In
+`room/timeline.rs`, upstream's `AppserviceRoom` snapshot (#845) replaces the
+per-appservice lookups; appservices without a callback URL are still skipped
+before any of them. `Cargo.lock` is upstream's plus the crates that OpenDAL's
+`reqsign-rustcrypto` signer needs.
+
+Removed because they no longer do anything:
+
+- `stream-lock-rolling-upgrade`: the fork's own `palpo_locked_stream_sn`
+  migration (`2026-11-30-000000`) and the version of upstream's
+  `2026-12-15-000000` migration that also accepted the old lock modes. They
+  served fork builds older than 0.7.0-custom.1 during that upgrade. Production
+  ran both migrations on 2026-12-19 and keeps its function, which accepts
+  upstream's lock modes too. Upstream's migration replaces the fork's older
+  function, so a database restored from before the upgrade still migrates.
+- `state-lookup-caches`: it held only a test. Upstream's
+  `database_state_lookups_reuse_immutable_ids` covers the same caches.
+- The Complement patch for `TestSyncOmitsStateChangeOnFilteredEvents`. Upstream
+  now sends the state before the timeline (#843) and passes the original test.
+- The fork's edits to upstream's own tests for room tags, invite-to-join state,
+  the sync protocol contract and federated device versions.
+
+Production can roll back to 0.7.0-custom.1 by restoring its image: this sync
+adds no migration. Two limits apply to that rollback:
+
+- A database that this build created, or migrated from before 2026-12-19, lacks
+  the record of the fork's old migration, so 0.7.0-custom.1 would fail to create
+  the function again. First run
+  `INSERT INTO __diesel_schema_migrations (version) VALUES ('20261130000000')`.
+- Clients whose filter limits presence or global account data can hold a sync
+  token with an `_r` or `_a` suffix, which 0.7.0-custom.1 rejects. They need a
+  fresh initial sync.
