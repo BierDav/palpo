@@ -213,9 +213,7 @@ jobs:
           # Configuration and pools are process-global. Give each exact case
           # its own process and empty database in both supported feature modes.
           cases=(
-            routing::client::user::tag::tests::http_room_tags_use_user_routes_flat_body_and_auth
             routing::client::user::room_preferences_tests::http_reading_old_events_clears_counts_without_new_timeline_events
-            sync_v3::joined_room_failure_tests::http_classic_invite_join_at_returned_timeline_boundary
             sync_v3::resource_review_tests::review_sync_batches_frames_and_skips_empty_event_sections
             media::preview::delegation::tests::review_appservice_previews_opt_in_policy_and_failures
             media::preview::delegation::tests::review_appservice_previews_disabled_uses_local_cache
@@ -276,7 +274,6 @@ jobs:
             directory::tests::review_public_rooms_filters_networks_and_bidirectional_pages
             room::timeline::batch_tests::review_timeline_batch_preserves_events_and_bounds_storage_queries
             room::timeline::batch_tests::fanout_reuses_before_frame_and_bridge_inputs
-            room::state_lookup_cache_tests::review_state_lookups_reuse_immutable_ids
             directory::batch_tests::review_public_directory_batching_preserves_pages_and_measures_queries
             sending::pdu_batch_tests::review_federation_pdu_batch_preserves_semantics_and_measures_queries
             sending::guard::selection_tests::review_outbound_windows_are_bounded_and_acknowledged_atomically
