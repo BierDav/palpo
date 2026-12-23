@@ -2544,7 +2544,7 @@ mod joined_room_failure_tests {
 
     #[tokio::test]
     #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
-    async fn http_classic_invite_join_at_returned_timeline_boundary() {
+    async fn database_classic_invite_join_at_returned_timeline_boundary() {
         use salvo::prelude::*;
         use salvo::test::{ResponseExt, TestClient};
         use serde_json::{Value, json};
