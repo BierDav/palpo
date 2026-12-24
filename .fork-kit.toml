@@ -72,3 +72,16 @@ tests = ["tests/custom_idle_sync.py"]
 id = "appservice-callback-url"
 summary = "Skip room event delivery to appservices without a callback URL (palpo-im/palpo#840)"
 paths = ["crates/server/src/room/timeline.rs"]
+
+[[patch]]
+id = "client-redacts"
+summary = "Name a redaction's target at the top level of every client format, also in rooms of version 11 and later"
+paths = [
+  "crates/server/src/event/pdu.rs",
+  "crates/server/src/event/sticky.rs",
+  "crates/server/src/routing/client/room/event.rs",
+  "crates/server/src/routing/client/room/redaction_format_tests.rs",
+  "crates/server/src/routing/client/room/redaction_review_tests.rs",
+  "crates/server/src/sync_v3.rs",
+]
+tests = ["database_redactions_name_their_target_in_every_client_format", "client_formats_name_the_redacted_event_the_room_version_does"]

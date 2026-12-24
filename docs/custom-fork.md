@@ -257,3 +257,17 @@ adds no migration. Two limits apply to that rollback:
 - Clients whose filter limits presence or global account data can hold a sync
   token with an `_r` or `_a` suffix, which 0.7.0-custom.1 rejects. They need a
   fresh initial sync.
+
+## 2026-12-24 redactions in client formats
+
+Since room version 11 a redaction names its target in `content.redacts` only.
+Palpo sent clients the event like that. Element Web reads the top-level
+`redacts`, so a deleted message stayed on screen until the page was reloaded.
+The Client-Server API asks servers to add the top-level copy.
+
+`PduEvent::client_redacts` now supplies it to the three formats that all client
+endpoints, appservice transactions and push share. It follows the room version,
+which `load_client_metadata` reads for redactions only. The field a room version
+does not use is not served: it can name any event, and the server neither checks
+nor acts on it. The redaction in a deleted event's `unsigned.redacted_because`
+gets the copy too. Storage and federation keep the signed event.
