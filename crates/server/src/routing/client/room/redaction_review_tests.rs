@@ -219,6 +219,7 @@ async fn append_inbound_redaction_pdu(
         transaction_endpoint: None,
         thread_participants: Default::default(),
         thread_latest: None,
+        redaction_room_version: None,
     };
     let mut pdu_json = to_canonical_object(&pdu).unwrap();
     pdu_json.remove("event_id");
