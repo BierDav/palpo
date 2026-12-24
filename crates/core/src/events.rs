@@ -120,6 +120,8 @@ pub mod audio;
 pub mod beacon;
 #[cfg(feature = "unstable-msc3489")]
 pub mod beacon_info;
+#[cfg(feature = "unstable-msc4391")]
+pub mod bot;
 pub mod call;
 pub mod direct;
 #[cfg(feature = "unstable-msc4359")]
@@ -149,6 +151,8 @@ pub mod media_preview_config;
 #[cfg(feature = "unstable-msc4171")]
 pub mod member_hints;
 pub mod message;
+#[cfg(feature = "unstable-msc4144")]
+pub mod per_message_profile;
 pub mod policy;
 #[cfg(feature = "unstable-msc3381")]
 pub mod poll;
