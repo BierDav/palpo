@@ -15,8 +15,8 @@ ignore = [".github/**", "docs/custom-fork.md", "Dockerfile.custom"]
 
 [[patch]]
 id = "sliding-sync-unread-counts"
-summary = "Regression test for unread counts when receipt events are disabled"
-paths = ["crates/server/src/routing/client/user.rs", "crates/server/src/routing/client/user/room_preferences_tests.rs"]
+summary = "Skip acknowledged zero-limit publications while preserving unread counts without receipts"
+paths = ["crates/server/src/sync_v5.rs", "crates/server/src/routing/client/user.rs", "crates/server/src/routing/client/user/room_preferences_tests.rs"]
 tests = ["http_reading_old_events_clears_counts_without_new_timeline_events"]
 
 [[patch]]

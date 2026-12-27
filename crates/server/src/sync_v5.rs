@@ -2261,10 +2261,18 @@ async fn process_rooms(
         }
 
         let can_use_incremental_batches = !is_initial && *room_since_sn < next_batch && is_member;
+        // The per-room cursor can lag the position the client just acknowledged.
+        // A zero-limit probe is only for new counts. Replaying a visible event
+        // from the previous window would mark an otherwise idle room as limited.
+        let timeline_since = if can_use_incremental_batches && *timeline_limit == 0 {
+            since_sn.max(*room_since_sn)
+        } else {
+            *room_since_sn
+        };
         let has_timeline_activity = !can_use_incremental_batches
             || timeline_max_pub
                 .get(room_id)
-                .is_some_and(|&sn| sn >= *room_since_sn)
+                .is_some_and(|&sn| sn >= timeline_since)
             || timeline_gap_rooms.contains(room_id);
 
         let timeline = if invite_state.is_some() {
@@ -2286,7 +2294,7 @@ async fn process_rooms(
                 Some(ignored_users),
             )
             .await?
-        } else if *room_since_sn >= next_batch || !has_timeline_activity {
+        } else if timeline_since >= next_batch || !has_timeline_activity {
             TimelineData {
                 events: Default::default(),
                 limited: false,
@@ -2295,11 +2303,11 @@ async fn process_rooms(
             }
         } else {
             // Incremental sync: use stream ordering to catch late-arriving events
-            // strictly within `[room_since_sn, next_batch)`.
+            // strictly within `[timeline_since, next_batch)`.
             crate::sync_v3::load_timeline_with_ignored(
                 sender_id,
                 room_id,
-                Some(BatchToken::new_live(*room_since_sn)),
+                Some(BatchToken::new_live(timeline_since)),
                 Some(BatchToken::new_live(next_batch)),
                 Some(&RoomEventFilter::with_limit(*timeline_limit)),
                 Some(ignored_users),
