@@ -48,8 +48,8 @@ tests = ["deferred_replication_wait_commits_locally_until_a_barrier"]
 
 [[patch]]
 id = "regression-suite"
-summary = "The fork's HTTP regressions"
-paths = ["tests/custom_idle_sync.py", "tests/README.md"]
+summary = "HTTP regressions and the timeline retry assertion for the pinned Clippy release"
+paths = ["tests/custom_idle_sync.py", "tests/README.md", "crates/server/src/room/timeline/batch_tests.rs"]
 
 [[patch]]
 id = "media-coordination"
