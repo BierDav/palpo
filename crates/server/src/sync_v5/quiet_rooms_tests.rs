@@ -252,8 +252,8 @@ async fn quiet_rooms() {
         })
         .count();
     assert_eq!(
-        membership_batches, 1,
-        "opening a subscription must batch membership reads"
+        membership_batches, 2,
+        "one batch for subscription admission and one for the final membership check"
     );
     // A change also goes out with the response after the one that first carried it.
     let returned = rooms_in(&subscribed);

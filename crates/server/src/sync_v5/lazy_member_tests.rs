@@ -96,6 +96,103 @@ async fn client_api(service: &Service, token: &str, path: &str, body: Value) -> 
     .await
 }
 
+#[test]
+#[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
+fn database_sliding_sync_batches_selected_memberships() {
+    run_database_test("sliding-memberships", selected_memberships);
+}
+
+async fn selected_memberships() {
+    const TOKEN: &str = "sliding-batch-owner";
+    configure();
+    create_user("batch-owner", TOKEN).await;
+    let service = Service::new(crate::routing::root());
+    let mut rooms = Vec::new();
+    for name in ["subscribed", "active", "idle", "also idle"] {
+        let created = client_api(
+            &service,
+            TOKEN,
+            "createRoom",
+            json!({
+                "room_version": "11", "name": name,
+            }),
+        )
+        .await;
+        rooms.push(created["room_id"].as_str().unwrap().to_owned());
+    }
+    let mut request = json!({
+        "conn_id": "batch-members",
+        "lists": {"all": {"ranges": [[0, 9]], "timeline_limit": 1, "required_state": []}}
+    });
+    let start = post(
+        &service,
+        TOKEN,
+        format!("{SYNC}?timeout=0"),
+        request.clone(),
+    )
+    .await;
+    assert_eq!(start["rooms"].as_object().unwrap().len(), rooms.len());
+    // Advance the stream without changing any room. An immediate idle poll can
+    // bypass room selection and leave the list's initial cursor at zero.
+    data::next_sn().await.unwrap();
+    let settled = post(
+        &service,
+        TOKEN,
+        format!("{SYNC}?timeout=0&pos={}", pos(&start)),
+        request.clone(),
+    )
+    .await;
+    let sent = send(
+        TestClient::put(format!(
+            "http://localhost/_matrix/client/v3/rooms/{}/send/m.room.message/batch",
+            rooms[1]
+        ))
+        .add_header("Authorization", format!("Bearer {TOKEN}"), true)
+        .json(&json!({"msgtype": "m.text", "body": "active"})),
+        &service,
+    )
+    .await;
+    assert_eq!(sent.status_code, Some(StatusCode::OK));
+    request["room_subscriptions"] = json!({(&rooms[0]): {
+        "timeline_limit": 0, "required_state": [["m.room.name", ""]]
+    }});
+    let spy = crate::test_database::sql_spy::SqlSpy::install().await;
+    let next = post(
+        &service,
+        TOKEN,
+        format!("{SYNC}?timeout=0&pos={}", pos(&settled)),
+        request,
+    )
+    .await;
+    let queries = spy.snapshot();
+    spy.uninstall().await;
+    let lookups: Vec<_> = queries
+        .iter()
+        .filter(|sql| {
+            // The invite snapshot also orders by ID but joins admission data.
+            sql.contains("FROM \"room_users\" WHERE")
+                && sql.contains("\"room_users\".\"state_data\"")
+                && sql.contains("\"room_users\".\"id\" DESC")
+        })
+        .collect();
+    assert_eq!(
+        lookups.len(),
+        2,
+        "one subscription batch and one room batch: {lookups:?}"
+    );
+    assert_eq!(
+        next["rooms"][&rooms[0]]["required_state"][0]["content"]["name"], "subscribed",
+        "{next}"
+    );
+    assert_eq!(
+        next["rooms"][&rooms[1]]["timeline"][0]["content"]["body"], "active",
+        "{next}"
+    );
+    for room in &rooms[2..] {
+        assert!(next["rooms"].get(room).is_none(), "{next}");
+    }
+}
+
 /// One request of a client's connection for the room's timeline, with lazy members.
 async fn sync(service: &Service, token: &str, pos: Option<&str>) -> Value {
     let url = match pos {
@@ -135,6 +232,90 @@ const OWNER: &str = "sliding-lazy-owner";
 const WATCHER: &str = "sliding-lazy-watcher";
 const MEMBER: &str = "sliding-lazy-member";
 const GUEST: &str = "sliding-lazy-guest";
+
+#[test]
+#[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
+fn database_sliding_sync_delivers_unread_counts_without_timeline() {
+    run_database_test("sliding-unread", unread_counts);
+}
+
+async fn unread_counts() {
+    const WRITER: &str = "sliding-counts-writer";
+    const READER: &str = "sliding-counts-reader";
+    configure();
+    create_user("counts-writer", WRITER).await;
+    let reader = create_user("counts-reader", READER).await;
+    crate::user::get_push_rules(&reader).await.unwrap();
+    let service = Service::new(crate::routing::root());
+    let created = client_api(
+        &service,
+        WRITER,
+        "createRoom",
+        json!({
+            "room_version": "11", "preset": "public_chat"
+        }),
+    )
+    .await;
+    let room = created["room_id"].as_str().unwrap();
+    client_api(&service, READER, &format!("join/{room}"), json!({})).await;
+    for enabled in [false, true] {
+        let request = json!({
+            "conn_id": format!("counts-{enabled}"),
+            "room_subscriptions": {(room): {"timeline_limit": 0}},
+            "extensions": {"receipts": {"enabled": enabled}}
+        });
+        let poll = async |prev: &Value| {
+            post(
+                &service,
+                READER,
+                format!("{SYNC}?timeout=0&pos={}", pos(prev)),
+                request.clone(),
+            )
+            .await
+        };
+        let mut last = post(
+            &service,
+            READER,
+            format!("{SYNC}?timeout=0"),
+            request.clone(),
+        )
+        .await;
+        for receipt in ["m.read", "m.read.private"] {
+            let mut sent = send(
+                TestClient::put(format!(
+                    "http://localhost/_matrix/client/v3/rooms/{room}/send/m.room.message/{enabled}-{receipt}"
+                ))
+                .add_header("Authorization", format!("Bearer {WRITER}"), true)
+                .json(&json!({"msgtype": "m.text", "body": "hello"})),
+                &service,
+            ).await;
+            let event = sent.take_json::<Value>().await.unwrap();
+            let id = event["event_id"].as_str().unwrap();
+            let unread = poll(&last).await;
+            assert_eq!(unread["rooms"][room]["notification_count"], 1, "{unread}");
+            // Settle the subscription past the message. Only the read cursor
+            // should make the next response include this room.
+            data::next_sn().await.unwrap();
+            let settled = poll(&unread).await;
+            client_api(
+                &service,
+                READER,
+                &format!("rooms/{room}/receipt/{receipt}/{id}"),
+                json!({}),
+            )
+            .await;
+            let read = poll(&settled).await;
+            assert_eq!(read["rooms"][room]["notification_count"], 0, "{read}");
+            assert_eq!(
+                read["extensions"]["receipts"]["rooms"].get(room).is_some(),
+                enabled,
+                "{read}"
+            );
+            last = poll(&read).await;
+            assert!(last["rooms"].get(room).is_none(), "{last}");
+        }
+    }
+}
 
 #[test]
 #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]

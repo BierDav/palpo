@@ -172,6 +172,28 @@ VALUES ('@fixture:fixture.test', 'FIXTURE', 'fixture-access', 0),
     # genuinely shared room, as required by upstream's visibility checks.
     request(f"rooms/{target_room}/invite", {"user_id": "@other:fixture.test"})
     request(f"join/{target_room}", {}, token="other-access")
+    # A client can lose the response and retry after restarting its send queue.
+    # Require one encrypted event and a transaction echo only on the originating device.
+    subscription = {
+        "conn_id": "send-retry",
+        "room_subscriptions": {target_room: {"timeline_limit": 10, "required_state": []}},
+    }
+    start = request(sliding_path + "?timeout=0", subscription)
+    peer_since = request("sync?timeout=0", token="other-access")["next_batch"]
+    send_path = f"rooms/{target_room}/send/m.room.encrypted/retry-1"
+    envelope = {"algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "Zml4dHVyZQ", "session_id": "fixture"}
+    sent = request(send_path, envelope, method="PUT")
+    assert request(send_path, envelope, method="PUT")["event_id"] == sent["event_id"]
+    resumed = request(sliding_path + "?timeout=0&pos=" + start["pos"], subscription)
+    peer = request("sync?timeout=0&since=" + peer_since, token="other-access")
+    for timeline, expected_txn in [
+        (resumed["rooms"][target_room]["timeline"], "retry-1"),
+        (peer["rooms"]["join"][target_room]["timeline"]["events"], None),
+    ]:
+        encrypted = [event for event in timeline if event["type"] == "m.room.encrypted"]
+        assert [event["event_id"] for event in encrypted] == [sent["event_id"]], encrypted
+        assert encrypted[0].get("unsigned", {}).get("transaction_id") == expected_txn, encrypted
+
     for i, receipt_type in enumerate(["m.read", "m.read.private"]):
         message = request(f"rooms/{target_room}/send/m.room.message/unread-{i}",
                           {"msgtype": "m.text", "body": "unread fixture"}, method="PUT", token="other-access")
@@ -356,7 +378,7 @@ UPDATE event_points SET before_frame_id=incomplete.id FROM incomplete WHERE even
     cleared_room = cleared["rooms"]["join"][target_room]
     assert cleared_room.get("unread_thread_notifications", {}).get(root["event_id"], {}).get(
         "notification_count", 0) == 0, cleared
-    print(f"PASS: idle room-list growth, invite/join boundaries, required-state-only sync, idle key counts, incremental events, "
+    print(f"PASS: encrypted send retries, idle room-list growth, invite/join boundaries, required-state-only sync, idle key counts, incremental events, "
           f"405-room encryption sync ({elapsed:.3f}s), missing join history, "
           f"and thread-count idle sync ({thread_elapsed:.3f}s)")
 except Exception:

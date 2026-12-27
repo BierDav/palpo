@@ -280,12 +280,40 @@ pub async fn set_event_state_before(
     }
 }
 
-/// Generates a new StateHash and associates it with the incoming event.
-///
-/// This adds all current state events (not including the incoming event).
-#[tracing::instrument(skip(new_pdu))]
+/// Associate a PDU with its state outside live publication.
 pub async fn append_to_state(new_pdu: &SnPduEvent) -> AppResult<i64> {
+    let frame_id = prepare_append_frame(new_pdu).await?;
+    if new_pdu.state_key.is_none() {
+        attach_message_frame(&mut crate::data::db(), &new_pdu.event_id, frame_id).await?;
+    }
+    Ok(frame_id)
+}
+
+/// Preserve a separately resolved inbound before-frame. Live sends do this
+/// on the publication connection so the frame and visibility commit together.
+pub(super) async fn attach_message_frame(
+    conn: &mut impl horme::GetConnection<Connection = AsyncPgConnection>,
+    event_id: &EventId,
+    frame_id: i64,
+) -> AppResult<()> {
+    diesel::sql_query(
+        "UPDATE event_points SET frame_id = $1, before_frame_id = COALESCE(before_frame_id, $1) \
+         WHERE event_id = $2",
+    )
+    .bind::<diesel::sql_types::BigInt, _>(frame_id)
+    .bind::<diesel::sql_types::Text, _>(event_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+#[tracing::instrument(skip(new_pdu))]
+pub(super) async fn prepare_append_frame(new_pdu: &SnPduEvent) -> AppResult<i64> {
     let prev_frame_id = frame_if_present(get_room_frame_id(&new_pdu.room_id, None).await)?;
+    let Some(state_key) = &new_pdu.state_key else {
+        return prev_frame_id
+            .ok_or_else(|| MatrixError::invalid_param("Room previous point must exists.").into());
+    };
     let states_parents = if let Some(prev_frame_id) = prev_frame_id {
         load_frame_info(prev_frame_id).await?
     } else {
@@ -303,55 +331,47 @@ pub async fn append_to_state(new_pdu: &SnPduEvent) -> AppResult<i64> {
         set_event_state_before(&new_pdu.event_id, &new_pdu.room_id, state_before).await?;
     }
 
-    if let Some(state_key) = &new_pdu.state_key {
-        let field_id = ensure_field(&new_pdu.event_ty.to_string().into(), state_key)
-            .await?
-            .id;
+    let field_id = ensure_field(&new_pdu.event_ty.to_string().into(), state_key)
+        .await?
+        .id;
 
-        let new_compressed_event = CompressedEvent::new(field_id, new_pdu.event_sn);
+    let new_compressed_event = CompressedEvent::new(field_id, new_pdu.event_sn);
 
-        let replaces = states_parents
-            .last()
-            .and_then(|info| find_compressed_event(&info.full_state, field_id));
+    let replaces = states_parents
+        .last()
+        .and_then(|info| find_compressed_event(&info.full_state, field_id));
 
-        if Some(new_compressed_event) == replaces {
-            let frame_id = prev_frame_id
-                .ok_or_else(|| MatrixError::invalid_param("Room previous point must exists."))?;
-            // Federation may have already resolved this event into current
-            // state. Its own publication still needs the accurate after-frame.
-            update_frame_id(&new_pdu.event_id, frame_id).await?;
-            return Ok(frame_id);
-        }
-
-        // TODO: state_hash with deterministic inputs
-        let mut appended = CompressedState::new();
-        appended.insert(new_compressed_event);
-
-        let mut disposed = CompressedState::new();
-        if let Some(replaces) = replaces {
-            disposed.insert(replaces);
-        }
-
-        let hash_data = utils::hash_keys([new_compressed_event.as_bytes()].into_iter());
-        let frame_id = ensure_frame(&new_pdu.room_id, hash_data).await?;
-        update_frame_id(&new_pdu.event_id, frame_id).await?;
-        calc_and_save_state_delta(
-            &new_pdu.room_id,
-            frame_id,
-            Arc::new(appended),
-            Arc::new(disposed),
-            2,
-            states_parents,
-        )
-        .await?;
-        Ok(frame_id)
-    } else {
+    if Some(new_compressed_event) == replaces {
         let frame_id = prev_frame_id
             .ok_or_else(|| MatrixError::invalid_param("Room previous point must exists."))?;
-
+        // Federation may have already resolved this event into current
+        // state. Its own publication still needs the accurate after-frame.
         update_frame_id(&new_pdu.event_id, frame_id).await?;
-        Ok(frame_id)
+        return Ok(frame_id);
     }
+
+    // TODO: state_hash with deterministic inputs
+    let mut appended = CompressedState::new();
+    appended.insert(new_compressed_event);
+
+    let mut disposed = CompressedState::new();
+    if let Some(replaces) = replaces {
+        disposed.insert(replaces);
+    }
+
+    let hash_data = utils::hash_keys([new_compressed_event.as_bytes()].into_iter());
+    let frame_id = ensure_frame(&new_pdu.room_id, hash_data).await?;
+    update_frame_id(&new_pdu.event_id, frame_id).await?;
+    calc_and_save_state_delta(
+        &new_pdu.room_id,
+        frame_id,
+        Arc::new(appended),
+        Arc::new(disposed),
+        2,
+        states_parents,
+    )
+    .await?;
+    Ok(frame_id)
 }
 
 pub async fn summary_stripped(event: &PduEvent) -> AppResult<Vec<RawJson<AnyStrippedStateEvent>>> {
@@ -515,36 +535,48 @@ pub async fn get_forward_extremities(room_id: &RoomId) -> AppResult<Vec<OwnedEve
 pub async fn set_forward_extremities<'a, I>(
     room_id: &RoomId,
     event_ids: I,
-    _lock: &RoomMutexGuard,
+    lock: &RoomMutexGuard,
 ) -> AppResult<()>
 where
     I: Iterator<Item = &'a EventId> + Send + 'a,
 {
-    let event_ids = event_ids.collect::<Vec<_>>();
-    // The caller holds the cross-process append fence. Publish the complete set
-    // atomically so readers never observe a delete/insert gap.
+    let event_ids: Vec<_> = event_ids.collect();
     connect()
         .transaction::<_, AppError, _>(async |conn| {
-            diesel::delete(
-                event_forward_extremities::table
-                    .filter(event_forward_extremities::room_id.eq(room_id))
-                    .filter(event_forward_extremities::event_id.ne_all(&event_ids)),
-            )
+            replace_extremities(conn, room_id, event_ids, None, lock).await
+        })
+        .await
+}
+
+/// The caller holds the room append fence. Live appends must use their
+/// publication transaction so a failed write cannot leave an unpublished tip.
+pub(super) async fn replace_extremities(
+    conn: &mut AsyncPgConnection,
+    room_id: &RoomId,
+    event_ids: Vec<&EventId>,
+    backward_marker: Option<&EventId>,
+    _lock: &RoomMutexGuard,
+) -> AppResult<()> {
+    diesel::delete(
+        event_forward_extremities::table
+            .filter(event_forward_extremities::room_id.eq(room_id))
+            .filter(event_forward_extremities::event_id.ne_all(&event_ids)),
+    )
+    .execute(conn)
+    .await?;
+    for event_id in event_ids {
+        diesel::insert_into(event_forward_extremities::table)
+            .values((
+                event_forward_extremities::room_id.eq(room_id),
+                event_forward_extremities::event_id.eq(event_id),
+            ))
+            .on_conflict_do_nothing()
             .execute(conn)
             .await?;
-            for event_id in event_ids {
-                diesel::insert_into(event_forward_extremities::table)
-                    .values((
-                        event_forward_extremities::room_id.eq(room_id),
-                        event_forward_extremities::event_id.eq(event_id),
-                    ))
-                    .on_conflict_do_nothing()
-                    .execute(conn)
-                    .await?;
-            }
-            Ok(())
-        })
-        .await?;
+    }
+    if let Some(event_id) = backward_marker {
+        insert_backward_marker(conn, room_id, event_id).await?;
+    }
     Ok(())
 }
 
@@ -560,16 +592,25 @@ pub async fn get_backward_extremities(room_id: &RoomId) -> AppResult<Vec<OwnedEv
     Ok(event_ids)
 }
 
+async fn insert_backward_marker(
+    conn: &mut impl horme::GetConnection<Connection = AsyncPgConnection>,
+    room_id: &RoomId,
+    event_id: &EventId,
+) -> AppResult<()> {
+    diesel::insert_into(event_backward_extremities::table)
+        .values((
+            event_backward_extremities::room_id.eq(room_id),
+            event_backward_extremities::event_id.eq(event_id),
+        ))
+        .on_conflict_do_nothing()
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 pub async fn update_backward_extremities(pdu: &SnPduEvent) -> AppResult<()> {
     if pdu.is_outlier {
-        diesel::insert_into(event_backward_extremities::table)
-            .values((
-                event_backward_extremities::room_id.eq(&pdu.room_id),
-                event_backward_extremities::event_id.eq(&pdu.event_id),
-            ))
-            .on_conflict_do_nothing()
-            .execute(&mut crate::data::db())
-            .await?;
+        insert_backward_marker(&mut crate::data::db(), &pdu.room_id, &pdu.event_id).await?;
     } else {
         let existing_ids = events::table
             .filter(events::room_id.eq(&pdu.room_id))

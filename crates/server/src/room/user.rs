@@ -294,8 +294,8 @@ pub(crate) async fn join_sn_for_event(
         // imported state fields can legitimately have unavailable history.
         let layers = match super::state::load_frame_info(frame_id).await {
             Ok(layers) => layers,
-            // A historical frame can be referenced before its delta is available.
-            // Like a missing member event, it cannot prove an earlier join.
+            // An imported frame can predate its delta. As with a missing
+            // before-frame ID, don't cache this provisional start.
             Err(error) if error.is_not_found() => return Ok(event_sn),
             Err(error) => return Err(error),
         };
@@ -625,13 +625,14 @@ pub async fn current_membership(
     )
 }
 
-/// Read the latest membership in each selected room using bounded queries.
+/// Match current_membership's latest row by ID, including stripped invite/knock
+/// state. Rooms without a membership row are absent from the result.
 pub(crate) async fn current_memberships(
     user_id: &UserId,
-    room_ids: &[&RoomId],
+    rooms: &[&RoomId],
 ) -> AppResult<HashMap<OwnedRoomId, CurrentMembership>> {
-    let mut memberships = HashMap::with_capacity(room_ids.len());
-    for chunk in room_ids.chunks(512) {
+    let mut memberships = HashMap::with_capacity(rooms.len());
+    for chunk in rooms.chunks(512) {
         let rows = room_users::table
             .filter(room_users::user_id.eq(user_id))
             .filter(room_users::room_id.eq_any(chunk))
@@ -645,18 +646,16 @@ pub(crate) async fn current_memberships(
             ))
             .load::<(OwnedRoomId, String, Seqnum, Option<JsonValue>)>(&mut crate::data::db())
             .await?;
-        memberships.extend(rows.into_iter().map(
-            |(room_id, membership, event_sn, stripped_state)| {
-                (
-                    room_id,
-                    CurrentMembership {
-                        membership: membership.into(),
-                        event_sn,
-                        stripped_state,
-                    },
-                )
-            },
-        ));
+        for (room, membership, event_sn, stripped_state) in rows {
+            memberships.insert(
+                room,
+                CurrentMembership {
+                    membership: membership.into(),
+                    event_sn,
+                    stripped_state,
+                },
+            );
+        }
     }
     Ok(memberships)
 }
