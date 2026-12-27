@@ -271,3 +271,18 @@ which `load_client_metadata` reads for redactions only. The field a room version
 does not use is not served: it can name any event, and the server neither checks
 nor acts on it. The redaction in a deleted event's `unsigned.redacted_because`
 gets the copy too. Storage and federation keep the signed event.
+
+## 2026-12-27 upstream sync
+
+Upstream now supplies the redaction targets, S3 signing, join-history fallback,
+URL-less appservice filtering, unread counts and membership batching. We keep
+the fork's HTTP and query-count tests, deferred replication wait and shared
+thumbnail rendering. The release fixture retries an encrypted send with the
+same transaction ID and checks what the sender and recipient see in sync.
+
+The fork already installed its media markers on 2026-12-10. The 2026-12-26
+migration adds the attempt ID and thumbnail claims in place. It preserves any
+pending deletions and reserved uploads. Fresh databases run both migrations.
+Use one writer and follow [the coordinated upgrade](UPGRADING.md) including
+the outstanding work checks. Old binaries cannot insert the new deletion
+markers. Roll forward if a deployment fails after migration.

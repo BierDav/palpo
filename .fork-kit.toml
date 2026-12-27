@@ -15,14 +15,14 @@ ignore = [".github/**", "docs/custom-fork.md", "Dockerfile.custom"]
 
 [[patch]]
 id = "sliding-sync-unread-counts"
-summary = "Deliver changed unread counts on sliding sync even with the receipts extension disabled"
+summary = "Skip acknowledged zero-limit publications while preserving unread counts without receipts"
 paths = ["crates/server/src/sync_v5.rs", "crates/server/src/routing/client/user.rs", "crates/server/src/routing/client/user/room_preferences_tests.rs"]
 tests = ["http_reading_old_events_clears_counts_without_new_timeline_events"]
 
 [[patch]]
 id = "sliding-sync-membership-batching"
-summary = "Batch current membership reads for rooms selected by Sliding Sync (palpo-im/palpo#842)"
-paths = ["crates/server/src/room/user.rs", "crates/server/src/sync_v5.rs", "crates/server/src/sync_v5/quiet_rooms_tests.rs"]
+summary = "Query-count regression for upstream Sliding Sync membership batching"
+paths = ["crates/server/src/sync_v5.rs", "crates/server/src/sync_v5/quiet_rooms_tests.rs"]
 tests = ["review_sliding_sync_batches_idle_room_memberships"]
 
 [[patch]]
@@ -48,40 +48,16 @@ tests = ["deferred_replication_wait_commits_locally_until_a_barrier"]
 
 [[patch]]
 id = "regression-suite"
-summary = "The fork's HTTP regressions"
-paths = ["tests/custom_idle_sync.py", "tests/README.md"]
-
-[[patch]]
-id = "s3-media-signing"
-summary = "Enable OpenDAL's S3 request signing provider with default features disabled"
-paths = ["Cargo.lock", "crates/server/Cargo.toml", "crates/server/src/storage.rs"]
-tests = ["storage::tests::s3_media_download_can_be_signed"]
+summary = "HTTP regressions and the timeline retry assertion for the pinned Clippy release"
+paths = ["tests/custom_idle_sync.py", "tests/README.md", "crates/server/src/room/timeline/batch_tests.rs"]
 
 [[patch]]
 id = "media-coordination"
-summary = "Release database media locks before object storage reads and writes (palpo-im/palpo#839)"
-paths = ["crates/data/migrations/2026-12-10-000001_media_fence_markers/**", "crates/data/src/media.rs", "crates/server/src/media.rs", "crates/server/src/media/coordination.rs", "crates/server/src/media/thumbnail.rs", "crates/server/src/media/upload.rs", "crates/server/src/routing/client/media.rs", "crates/server/src/routing/federation/media.rs"]
-
-[[patch]]
-id = "missing-join-history"
-summary = "Use the known join position when its historical state frame is missing (palpo-im/palpo#838)"
-paths = ["crates/server/src/room/user.rs"]
-tests = ["tests/custom_idle_sync.py"]
-
-[[patch]]
-id = "appservice-callback-url"
-summary = "Skip room event delivery to appservices without a callback URL (palpo-im/palpo#840)"
-paths = ["crates/server/src/room/timeline.rs"]
-
-[[patch]]
-id = "client-redacts"
-summary = "Name a redaction's target at the top level of every client format, also in rooms of version 11 and later"
+summary = "Upgrade the fork's existing media claims and share concurrent thumbnail renders"
 paths = [
-  "crates/server/src/event/pdu.rs",
-  "crates/server/src/event/sticky.rs",
-  "crates/server/src/routing/client/room/event.rs",
-  "crates/server/src/routing/client/room/redaction_format_tests.rs",
-  "crates/server/src/routing/client/room/redaction_review_tests.rs",
-  "crates/server/src/sync_v3.rs",
+  "crates/data/migrations/2026-12-10-000001_media_fence_markers/**",
+  "crates/data/migrations/2026-12-26-000001_media_fence_markers/**",
+  "crates/server/src/media/thumbnail.rs",
+  "crates/server/src/routing/client/media.rs",
+  "crates/server/src/routing/federation/media.rs",
 ]
-tests = ["database_redactions_name_their_target_in_every_client_format", "client_formats_name_the_redacted_event_the_room_version_does"]
