@@ -1944,8 +1944,14 @@ async fn fetch_subscriptions(
     known_rooms: &KnownRooms,
 ) -> AppResult<BTreeSet<OwnedRoomId>> {
     let mut known_subscription_rooms = BTreeSet::new();
+    let ids: Vec<&RoomId> = req_body
+        .room_subscriptions
+        .keys()
+        .map(AsRef::as_ref)
+        .collect();
+    let memberships = room::user::current_memberships(sender_id, &ids).await?;
     for (room_id, room) in &req_body.room_subscriptions {
-        match room::user::current_membership(sender_id, room_id).await? {
+        match memberships.get(room_id) {
             // A user subscribes to a room they have a part in: a room's ID alone opens
             // nothing of the room.
             None => continue,
@@ -2089,13 +2095,13 @@ async fn process_rooms(
         }
     }
 
+    // Notification counts are room fields even when the client opts out of receipts.
+    let read_cursors = room::user::last_read_notifications(sender_id, &incremental_ids).await?;
     let mut timeline_max_pub: std::collections::HashMap<OwnedRoomId, Seqnum> =
         std::collections::HashMap::new();
     let mut timeline_gap_rooms: HashSet<OwnedRoomId> = HashSet::new();
     let mut account_data_changed_rooms: HashSet<OwnedRoomId> = HashSet::new();
     let mut receipt_changed_rooms: HashSet<OwnedRoomId> = HashSet::new();
-    let notification_cursors =
-        room::user::last_read_notifications(sender_id, &incremental_ids).await?;
     if let Some(min_since) = min_incremental_since {
         #[derive(diesel::QueryableByName)]
         struct RoomMaxSn {
@@ -2106,7 +2112,6 @@ async fn process_rooms(
         }
         for chunk in incremental_ids.chunks(512) {
             let chunk_strs: Vec<&str> = chunk.iter().map(|id| id.as_str()).collect();
-            let chunk_ids: Vec<&RoomId> = chunk.iter().map(AsRef::as_ref).collect();
             let pub_rows = diesel::sql_query(
                 "SELECT room_id, MAX(live_published_sn) AS max_sn \
                  FROM event_points \
@@ -2125,7 +2130,7 @@ async fn process_rooms(
             }
 
             let gap_rows = timeline_gaps::table
-                .filter(timeline_gaps::room_id.eq_any(&chunk_ids))
+                .filter(timeline_gaps::room_id.eq_any(chunk))
                 .filter(timeline_gaps::event_sn.ge(min_since))
                 .filter(timeline_gaps::event_sn.lt(next_batch))
                 .select(timeline_gaps::room_id)
@@ -2137,7 +2142,7 @@ async fn process_rooms(
             if account_data_enabled {
                 let ad_rows = user_datas::table
                     .filter(user_datas::user_id.eq(sender_id))
-                    .filter(user_datas::room_id.eq_any(&chunk_ids))
+                    .filter(user_datas::room_id.eq_any(chunk))
                     .filter(user_datas::occur_sn.ge(min_since))
                     .filter(user_datas::occur_sn.le(next_batch.saturating_sub(1)))
                     .select(user_datas::room_id)
@@ -2149,7 +2154,7 @@ async fn process_rooms(
 
             if receipts_enabled {
                 let rcpt_rows = event_receipts::table
-                    .filter(event_receipts::room_id.eq_any(&chunk_ids))
+                    .filter(event_receipts::room_id.eq_any(chunk))
                     .filter(event_receipts::sn.ge(min_since))
                     .filter(event_receipts::sn.lt(next_batch))
                     .filter(
@@ -2166,8 +2171,9 @@ async fn process_rooms(
         }
     }
 
+    // Refresh after selection: list and subscription membership can change
+    // while the request is being assembled.
     let mut memberships = room::user::current_memberships(sender_id, &all_todo_ids).await?;
-
     for (
         room_id,
         TodoRoom {
@@ -2551,18 +2557,16 @@ async fn process_rooms(
                 required_state.push(pdu.to_sync_state_event_for(sender_id, Some(device_id)));
             }
         }
-        // Notification counts are part of the room response even when the receipts
-        // extension is disabled. A cursor at next_batch belongs to the next response.
-        let notification_counts_changed = is_member
-            && notification_cursors
-                .get(room_id)
-                .is_some_and(|sn| (*room_since_sn..next_batch).contains(sn));
+        let counts_changed = can_use_incremental_batches
+            && (read_cursors.get(room_id).is_some_and(|sn| (*room_since_sn..next_batch).contains(sn))
+                // A zero-limit timeline still probes for a visible publication.
+                || (*timeline_limit == 0 && timeline.limited));
         if !is_initial
+            && !counts_changed
             && timeline.events.is_empty()
             && invite_state.is_none()
             && receipt_size == 0
             && required_state.is_empty()
-            && !notification_counts_changed
         {
             continue;
         }

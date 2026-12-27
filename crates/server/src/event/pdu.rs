@@ -199,8 +199,98 @@ async fn joined_at_event(
     Ok(joined)
 }
 
+/// One viewer, one room and one bounded timeline chunk. A join is reusable
+/// only for the exact immutable frame that established it. Never cache an
+/// event's visibility decision (sticky, rejection and expiry are per-event).
+pub(crate) struct TimelineViewer<'a> {
+    user: &'a UserId,
+    room: &'a RoomId,
+    frames: std::collections::HashMap<OwnedEventId, (Seqnum, Option<i64>, Option<i64>)>,
+    joined: Option<i64>,
+    membership: Option<(i64, MembershipState)>,
+}
+
+impl<'a> TimelineViewer<'a> {
+    pub(crate) async fn load(user: &'a UserId, room: &'a RoomId, ids: Vec<&EventId>) -> Self {
+        // Optional prefetch. A failed batch must leave the original per-event
+        // error handling intact, including publication-window failures.
+        let rows = event_points::table
+            .filter(event_points::room_id.eq(room))
+            .filter(event_points::event_id.eq_any(ids))
+            .select((
+                event_points::event_id,
+                event_points::event_sn,
+                event_points::before_frame_id,
+                event_points::frame_id,
+            ))
+            .load::<(OwnedEventId, Seqnum, Option<i64>, Option<i64>)>(&mut crate::data::db())
+            .await
+            .unwrap_or_default();
+        Self {
+            user,
+            room,
+            joined: None,
+            membership: None,
+            frames: rows
+                .into_iter()
+                .map(|(id, sn, before, after)| (id, (sn, before, after)))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn user(&self) -> &UserId {
+        self.user
+    }
+
+    fn frames_for(&self, pdu: &SnPduEvent) -> Option<(Option<i64>, Option<i64>)> {
+        if pdu.state_key.is_some() || pdu.room_id != self.room {
+            return None;
+        }
+        let &(sn, before, after) = self.frames.get(&pdu.event_id)?;
+        (sn == pdu.event_sn).then_some((before, after))
+    }
+
+    pub(crate) async fn allows(&mut self, pdu: &SnPduEvent) -> AppResult<bool> {
+        pdu.fanout_visibility(&[])
+            .allows_inner(self.user, Some(self))
+            .await
+    }
+
+    pub(crate) async fn add_membership(&mut self, pdu: &mut SnPduEvent) -> AppResult<()> {
+        let Some((_, Some(frame))) = self.frames_for(pdu) else {
+            return pdu.add_unsigned_membership(self.user).await;
+        };
+        let membership = if self.joined == Some(frame) {
+            MembershipState::Join
+        } else if let Some((id, value)) = &self.membership
+            && *id == frame
+        {
+            value.clone()
+        } else {
+            let Ok(value) = state::user_membership(frame, self.user).await else {
+                return pdu.add_unsigned_membership(self.user).await;
+            };
+            self.membership = Some((frame, value.clone()));
+            value
+        };
+        pdu.unsigned.insert(
+            "membership".to_owned(),
+            to_raw_value(&membership.to_string())?,
+        );
+        Ok(())
+    }
+}
+
 impl FanoutVisibility<'_> {
     pub(crate) async fn allows(&self, user_id: &UserId) -> AppResult<bool> {
+        self.allows_inner(user_id, None).await
+    }
+
+    async fn allows_inner(
+        &self,
+        user_id: &UserId,
+        viewer: Option<&mut TimelineViewer<'_>>,
+    ) -> AppResult<bool> {
         #[cfg(feature = "unstable-msc1763")]
         if crate::retention::is_expired(
             &self.event.event_id,
@@ -231,6 +321,12 @@ impl FanoutVisibility<'_> {
             return Ok(true);
         }
 
+        if let Some(viewer) = viewer.as_ref()
+            && let Some((Some(before), _)) = viewer.frames_for(self.event)
+            && viewer.joined == Some(before)
+        {
+            return Ok(true);
+        }
         let visibility = self
             .cache
             .get_or_try_init(|| self.event.visibility())
@@ -282,6 +378,13 @@ impl FanoutVisibility<'_> {
         // visibility rule. Avoid the considerably more expensive ancestry lookup on
         // this overwhelmingly common path.
         if membership.as_ref() == Some(&MembershipState::Join) {
+            if let Some(viewer) = viewer
+                && viewer
+                    .frames_for(self.event)
+                    .is_some_and(|(before, _)| before == Some(frame_id))
+            {
+                viewer.joined = Some(frame_id);
+            }
             return Ok(true);
         }
         let joined_after = uses_shared_visibility
@@ -766,6 +869,10 @@ impl PduEvent {
     }
 
     fn unsigned_without_transaction_id(&self) -> BTreeMap<String, Box<RawJsonValue>> {
+        self.filtered_unsigned(true)
+    }
+
+    fn filtered_unsigned(&self, for_client: bool) -> BTreeMap<String, Box<RawJsonValue>> {
         let mut unsigned = self.unsigned.clone();
         unsigned.remove("transaction_id");
         unsigned.remove(STORED_DELAY_ID_KEY);
@@ -778,7 +885,7 @@ impl PduEvent {
             {
                 strip_embedded_metadata(&mut value);
                 // As in `client_redacts`: this event is what the redaction inside it removed.
-                if key == "redacted_because" && value["type"] == "m.room.redaction" {
+                if for_client && key == "redacted_because" && value["type"] == "m.room.redaction" {
                     value["redacts"] = json!(self.event_id);
                 }
                 // The summary of a thread holds its latest reply, which not everyone who is
@@ -854,28 +961,48 @@ impl PduEvent {
     /// Hydrate device provenance, thread participation and the room version of a redaction
     /// from trusted local state.
     pub(crate) async fn load_client_metadata(&mut self) -> AppResult<()> {
-        self.redaction_room_version = None;
-        if self.event_ty == TimelineEventType::RoomRedaction {
+        let room_version = if self.event_ty == TimelineEventType::RoomRedaction {
             // Not `room::get_version`: it may load the create event, and so end up here again.
-            self.redaction_room_version = rooms::table
+            rooms::table
                 .find(&self.room_id)
                 .select(rooms::version)
                 .first::<String>(&mut connect())
                 .await
                 .optional()?
-                .and_then(|version| RoomVersionId::try_from(version.as_str()).ok());
-        }
+                .and_then(|version| RoomVersionId::try_from(version.as_str()).ok())
+        } else {
+            None
+        };
+        self.load_client_metadata_with_room_version(room_version, None)
+            .await
+    }
+
+    pub(crate) async fn load_client_metadata_with_room_version(
+        &mut self,
+        room_version: Option<RoomVersionId>,
+        metadata: Option<&JsonValue>,
+    ) -> AppResult<()> {
+        self.redaction_room_version = if self.event_ty == TimelineEventType::RoomRedaction {
+            room_version
+        } else {
+            None
+        };
         self.transaction_device = None;
         if let Some(txn_id) = self.unsigned.get("transaction_id")
             && let Ok(txn_id) = serde_json::from_str::<OwnedTransactionId>(txn_id.get())
         {
-            self.transaction_device = crate::data::room::transaction_id::get_event_device(
-                &txn_id,
-                &self.sender,
-                &self.room_id,
-                &self.event_id,
-            )
-            .await?;
+            use crate::data::room::transaction_id;
+            self.transaction_device =
+                transaction_id::transaction_device(metadata, &self.sender, &txn_id);
+            if self.transaction_device.is_none() {
+                self.transaction_device = transaction_id::get_event_device(
+                    &txn_id,
+                    &self.sender,
+                    &self.room_id,
+                    &self.event_id,
+                )
+                .await?;
+            }
         }
         self.thread_participants.clear();
         if self
@@ -994,6 +1121,7 @@ impl PduEvent {
     fn to_message_like_event_with_unsigned(
         &self,
         unsigned: &BTreeMap<String, Box<RawJsonValue>>,
+        redacts: Option<&EventId>,
     ) -> RawJson<AnyMessageLikeEvent> {
         let mut data = json!({
             "content": self.content,
@@ -1010,7 +1138,7 @@ impl PduEvent {
         if let Some(state_key) = &self.state_key {
             data["state_key"] = json!(state_key);
         }
-        if let Some(redacts) = self.client_redacts() {
+        if let Some(redacts) = redacts {
             data["redacts"] = json!(redacts);
         }
         if let Some(sticky) = self.sticky_object() {
@@ -1027,11 +1155,23 @@ impl PduEvent {
     ) -> RawJson<AnyMessageLikeEvent> {
         self.to_message_like_event_with_unsigned(
             self.unsigned_for_recipient(recipient, device_id).as_ref(),
+            self.client_redacts().as_deref(),
         )
     }
 
     pub fn to_message_like_event_without_transaction_id(&self) -> RawJson<AnyMessageLikeEvent> {
-        self.to_message_like_event_with_unsigned(&self.unsigned_without_transaction_id())
+        self.to_message_like_event_with_unsigned(
+            &self.unsigned_without_transaction_id(),
+            self.client_redacts().as_deref(),
+        )
+    }
+
+    /// Persist a shared reply without adding client-only redaction fields.
+    pub(crate) fn to_stored_thread_reply(&self) -> RawJson<AnyMessageLikeEvent> {
+        self.to_message_like_event_with_unsigned(
+            &self.filtered_unsigned(false),
+            self.redacts.as_deref(),
+        )
     }
 
     #[tracing::instrument]
@@ -1483,46 +1623,46 @@ impl PduBuilder {
                 crate::core::signatures::MAX_PDU_BYTES
             ))
         })?;
-        let (event_sn, event_guard) = crate::event::ensure_event_sn(room_id, &pdu.event_id).await?;
         let received_at = UnixMillis::now();
         let content_value: JsonValue = serde_json::from_str(pdu.content.get())?;
-        let db_event = NewDbEvent {
-            id: pdu.event_id.to_owned(),
-            sn: event_sn,
-            ty: pdu.event_ty.to_string(),
-            room_id: pdu.room_id.to_owned(),
-            unrecognized_keys: None,
-            depth: pdu.depth as i64,
-            topological_ordering: pdu.depth as i64,
-            stream_ordering: event_sn,
-            origin_server_ts: pdu.origin_server_ts,
-            received_at: Some(received_at.0 as i64),
-            sender_id: Some(sender_id.to_owned()),
-            contains_url: content_value.get("url").is_some(),
-            worker_id: None,
-            state_key: pdu.state_key.clone(),
-            is_outlier: true,
-            soft_failed: false,
-            is_rejected: false,
-            rejection_reason: None,
-        };
-        let event_data = DbEventData {
-            event_id: pdu.event_id.clone(),
-            event_sn,
-            room_id: pdu.room_id.to_owned(),
-            internal_metadata: pdu.transaction_metadata(),
-            json_data: serde_json::to_value(&pdu_json)?,
-            format_version: None,
-        };
-        // Store the event metadata and JSON as one unit. Feature-specific indexes which
-        // make an outlier intentionally observable can join this transaction rather than
-        // racing a separately committed event row.
-        connect()
+        let json_data = serde_json::to_value(&pdu_json)?;
+        let internal_metadata = pdu.transaction_metadata();
+        let (event_sn, event_guard) = connect()
             .transaction::<_, AppError, _>(async |conn| {
+                let (event_sn, guard) =
+                    super::reserve_event_sn(conn, room_id, &pdu.event_id).await?;
+                let db_event = NewDbEvent {
+                    id: pdu.event_id.to_owned(),
+                    sn: event_sn,
+                    ty: pdu.event_ty.to_string(),
+                    room_id: pdu.room_id.to_owned(),
+                    unrecognized_keys: None,
+                    depth: pdu.depth as i64,
+                    topological_ordering: pdu.depth as i64,
+                    stream_ordering: event_sn,
+                    origin_server_ts: pdu.origin_server_ts,
+                    received_at: Some(received_at.0 as i64),
+                    sender_id: Some(sender_id.to_owned()),
+                    contains_url: content_value.get("url").is_some(),
+                    worker_id: None,
+                    state_key: pdu.state_key.clone(),
+                    is_outlier: true,
+                    soft_failed: false,
+                    is_rejected: false,
+                    rejection_reason: None,
+                };
+                let event_data = DbEventData {
+                    event_id: pdu.event_id.clone(),
+                    event_sn,
+                    room_id: pdu.room_id.to_owned(),
+                    internal_metadata,
+                    json_data,
+                    format_version: None,
+                };
                 db_event.save_with_conn(conn).await?;
                 event_data.save_with_conn(conn).await?;
                 crate::event::sticky::record_with_conn(conn, &pdu, event_sn, received_at).await?;
-                Ok(())
+                Ok((event_sn, guard))
             })
             .await?;
 
@@ -1616,6 +1756,8 @@ impl PduBuilder {
 
         let temp_event_id =
             OwnedEventId::try_from(format!("$backfill_{}", Ulid::generate())).unwrap();
+        let redaction_room_version =
+            (event_type == TimelineEventType::RoomRedaction).then(|| room_version.clone());
 
         let mut pdu = PduEvent {
             event_id: temp_event_id.clone(),
@@ -1643,7 +1785,7 @@ impl PduBuilder {
             transaction_endpoint,
             thread_participants: Default::default(),
             thread_latest: None,
-            redaction_room_version: None,
+            redaction_room_version,
         };
 
         // MSC4354: the sticky object is top level, not inside `content`, so that it stays

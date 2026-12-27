@@ -204,26 +204,29 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn s3_media_download_can_be_signed() -> AppResult<()> {
+    async fn s3_presigns_media_reads_with_configured_credentials() {
         let storage = PreparedStorage::prepare(&StorageConfig::S3 {
-            bucket: "test-bucket".to_owned(),
-            region: "us-east-1".to_owned(),
-            endpoint: Some("https://s3.example.invalid".to_owned()),
-            access_key_id: Some("test-access-key".to_owned()),
-            secret_access_key: Some("test-secret-key".to_owned()),
+            bucket: "test-bucket".into(),
+            region: "us-east-1".into(),
+            endpoint: Some("https://s3.example.invalid".into()),
+            access_key_id: Some("test-access-key".into()),
+            secret_access_key: Some("test-secret-key".into()),
             prefix: String::new(),
             path_style: false,
-            redirect: false,
+            redirect: true,
             presign_expiry: 300,
-        })?;
+        })
+        .unwrap();
         let request = storage
             .operator
-            .presign_read("media/example.org/test-image", Duration::from_secs(60))
-            .await?;
-
-        let query = request.uri().query().expect("signed URL has a query");
+            .presign_read(
+                "media/example.org/foo",
+                storage.redirect.unwrap().presign_expiry,
+            )
+            .await
+            .unwrap();
+        let query = request.uri().query().unwrap();
         assert!(query.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
         assert!(query.contains("X-Amz-Signature="));
-        Ok(())
     }
 }
