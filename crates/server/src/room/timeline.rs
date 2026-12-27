@@ -342,6 +342,25 @@ pub async fn append_pdu(
         .await
 }
 
+async fn save_predecessors(
+    conn: &mut diesel_async::AsyncPgConnection,
+    pdu: &SnPduEvent,
+) -> AppResult<()> {
+    let edges: Vec<_> = pdu
+        .prev_events
+        .iter()
+        .map(|prev_id| NewDbEventEdge {
+            room_id: pdu.room_id.clone(),
+            event_depth: pdu.depth as i64,
+            event_id: pdu.event_id.clone(),
+            event_sn: pdu.event_sn,
+            prev_id: prev_id.clone(),
+        })
+        .collect();
+    NewDbEventEdge::save_batch_with_conn(conn, &edges).await?;
+    Ok(())
+}
+
 async fn append_pdu_fenced(
     pdu: &SnPduEvent,
     mut pdu_json: CanonicalJsonObject,
@@ -418,9 +437,11 @@ async fn append_pdu_fenced(
         // Only add the incoming event as a forward extremity if it is not already in the DB
         leaves.insert(pdu.event_id.clone());
     }
-    state::set_forward_extremities(&pdu.room_id, leaves.iter().map(Borrow::borrow), state_lock)
-        .await?;
-    state::update_backward_extremities(pdu).await?;
+    // Gap discovery can traverse history and needs separate query connections.
+    // Local outliers only need a marker, written with the forward set below.
+    if !pdu.is_outlier {
+        state::update_backward_extremities(pdu).await?;
+    }
 
     #[derive(Deserialize, Clone, Debug)]
     struct ExtractEventId {
@@ -619,7 +640,7 @@ async fn append_pdu_fenced(
 
     // Prepare the exact after-state while the PDU is still an outlier. Its
     // publication cursor, immutable snapshot and live visibility commit below.
-    let frame_id = state::append_to_state(pdu).await?;
+    let frame_id = state::prepare_append_frame(pdu).await?;
     let event_data = DbEventData {
         event_id: pdu.event_id.clone(),
         event_sn: pdu.event_sn,
@@ -628,30 +649,29 @@ async fn append_pdu_fenced(
         json_data: serde_json::to_value(&pdu_json)?,
         format_version: None,
     };
-    // Event JSON is the timeline's visibility gate. Keep it in the same transaction as
-    // promotion so feature branches can add derived visibility indexes here without
-    // exposing a partially published event to another server process.
+    // An idempotent retry can return the published event without appending it
+    // again. Commit the graph with visibility, before notifying any readers.
     connect()
         .transaction::<_, AppError, _>(async |conn| {
             event_data.save_with_conn(conn).await?;
+            state::replace_extremities(
+                conn,
+                &pdu.room_id,
+                leaves.iter().map(Borrow::borrow).collect(),
+                pdu.is_outlier.then_some(&*pdu.event_id),
+                state_lock,
+            )
+            .await?;
+            save_predecessors(conn, pdu).await?;
             crate::event::sticky::publish_live_frame_with_conn(conn, pdu, frame_id).await?;
+            if pdu.state_key.is_none() {
+                state::attach_message_frame(conn, &pdu.event_id, frame_id).await?;
+            }
             Ok(())
         })
         .await?;
 
     crate::watcher::notify_scope(pdu.room_id.as_str());
-    for prev_id in &pdu.prev_events {
-        let new_edge = NewDbEventEdge {
-            room_id: pdu.room_id.clone(),
-            event_depth: pdu.depth as i64,
-            event_id: pdu.event_id.clone(),
-            event_sn: pdu.event_sn,
-            prev_id: prev_id.clone(),
-        };
-        if let Err(e) = new_edge.save().await {
-            error!("failed to save event edge: {}", e);
-        }
-    }
 
     // Update Relationships
     #[derive(Deserialize, Clone, Debug)]
@@ -664,7 +684,11 @@ async fn append_pdu_fenced(
 
     // We set the room state after inserting the pdu, so that we never have a moment in time
     // where events in the current room state do not exist
-    state::set_room_state(&pdu.room_id, frame_id).await?;
+    // Non-state events already reference the current room frame. Avoid a
+    // separate invitation-lock transaction and a redundant room row update.
+    if pdu.state_key.is_some() {
+        state::set_room_state(&pdu.room_id, frame_id).await?;
+    }
 
     #[cfg(feature = "unstable-msc4495")]
     {
@@ -705,16 +729,16 @@ async fn append_pdu_fenced(
     // Use the same bounded relation resolver as receipt validation, including
     // indirect references/reactions. Do this once before per-recipient actions.
     let thread_root = super::receipt::event_thread_root(pdu).await?;
-    diesel::update(event_points::table.find(&pdu.event_id))
-        .set(event_points::thread_id.eq(thread_root))
-        .execute(&mut crate::data::db())
-        .await?;
-    let sync_pdu = pdu.to_sync_room_event_without_transaction_id();
-
-    // Fetch power levels and the member count once for the room, outside the per-user loop
-    let power_levels = crate::room::get_power_levels(pdu.room_id()).await.ok();
-    let member_count = crate::room::joined_member_count(pdu.room_id()).await?;
-
+    // Plain messages already have a NULL thread. Avoid rewriting the row,
+    // but still clear a stale thread when reprocessing an event.
+    diesel::update(
+        event_points::table
+            .find(&pdu.event_id)
+            .filter(event_points::thread_id.is_distinct_from(thread_root.as_deref())),
+    )
+    .set(event_points::thread_id.eq(thread_root.as_deref()))
+    .execute(&mut crate::data::db())
+    .await?;
     let mut recipients = super::get_our_real_users(&pdu.room_id).await?;
     let invite_target = crate::user::pusher::local_invite_target(pdu);
     // Invited users do not receive ordinary room events. Only the exact local
@@ -731,6 +755,12 @@ async fn append_pdu_fenced(
         .collect();
 
     if !candidate_recipients.is_empty() {
+        let sync_pdu = pdu.to_sync_room_event_without_transaction_id();
+
+        // Fetch power levels and the member count once for the room, outside the per-user loop
+        let power_levels = crate::room::get_power_levels(pdu.room_id()).await.ok();
+        let member_count = crate::room::joined_member_count(pdu.room_id()).await?;
+
         let mut push_inputs = data::user::pusher::load_recipient_push_inputs(
             &pdu.room_id,
             &candidate_recipients,
@@ -818,11 +848,13 @@ async fn append_pdu_fenced(
     let all_appservices = crate::appservice::all().await?;
     let service_room = super::AppserviceRoom::new(&pdu.room_id);
     for appservice in all_appservices.values() {
-        if !appservice
+        // Inbound-only registrations still own their namespaces, but cannot
+        // receive transactions. Skip them before loading room membership.
+        if appservice
             .registration
             .url
             .as_deref()
-            .is_some_and(|url| !url.trim().is_empty())
+            .is_none_or(|url| url.trim().is_empty())
         {
             continue;
         }

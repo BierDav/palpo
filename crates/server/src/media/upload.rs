@@ -70,6 +70,21 @@ async fn publish_with_operator(
     payload: &[u8],
     started_at: UnixMillis,
 ) -> AppResult<()> {
+    let key = storage::media_key(storage_origin, &metadata.media_id);
+    publish_with_write(operator, storage_origin, metadata, started_at, async {
+        operator.write(&key, payload.to_vec()).await?;
+        Ok(())
+    })
+    .await
+}
+
+async fn publish_with_write(
+    operator: &opendal::Operator,
+    storage_origin: &str,
+    metadata: NewDbMetadata,
+    started_at: UnixMillis,
+    write: impl Future<Output = AppResult<()>>,
+) -> AppResult<()> {
     let server = metadata.origin_server.clone();
     let media_id = metadata.media_id.clone();
     let owner = metadata
@@ -125,12 +140,9 @@ async fn publish_with_operator(
     // Only the claim holder writes this key. A failed or crashed earlier attempt
     // can leave an unreferenced object here. It is not downloadable without
     // metadata and is overwritten by the next attempt.
-    let key = storage::media_key(storage_origin, &media_id);
-    let written =
-        match tokio::time::timeout(WRITE_LIMIT, operator.write(&key, payload.to_vec())).await {
-            Ok(result) => result.map(|_| ()).map_err(AppError::from),
-            Err(_) => Err(AppError::internal("media upload storage write timed out")),
-        };
+    let written = tokio::time::timeout(WRITE_LIMIT, write)
+        .await
+        .unwrap_or_else(|_| Err(AppError::internal("media upload storage write timed out")));
     if let Err(error) = written {
         release_claim(&server, &media_id, &token).await;
         return Err(error);
@@ -146,6 +158,11 @@ async fn publish_with_operator(
             return Ok(Outcome::Deleted);
         }
         let reservation = data::media::lock_upload_reservation(conn, &server, &media_id).await?;
+        // A deletion can finish while the write is in flight. Its final
+        // transaction retires the reservation together with the marker.
+        if reservation.is_none() {
+            return Ok(Outcome::Deleted);
+        }
         authorize(reservation.as_ref(), &owner, started_at)?;
         if data::media::complete_claimed_upload(conn, &metadata, &token).await? {
             Ok(Outcome::Published)
@@ -157,10 +174,10 @@ async fn publish_with_operator(
     match outcome {
         Ok(Outcome::Published) => Ok(()),
         Ok(Outcome::Deleted) => {
-            // The deletion's storage pass may have run before this write. The
-            // object is ours alone while the claim is held.
-            let _ = operator.delete(&key).await;
-            release_claim(&server, &media_id, &token).await;
+            // An earlier storage pass may have missed this write. Start a new
+            // durable pass so failure leaves an ID for an administrator to retry,
+            // even when the original pass already retired the reservation.
+            super::coordination::delete_media(operator, storage_origin, &server, &media_id).await?;
             Err(MatrixError::not_found("Media reservation not found").into())
         }
         // Leave the object: it may already be the next claim holder's.
@@ -284,8 +301,7 @@ mod tests {
     }
 
     /// A stalled storage write must hold neither the media fence nor a database
-    /// transaction. A FIFO blocks the write until the test reads it.
-    #[cfg(unix)]
+    /// transaction. Let a competing deletion finish before the write returns.
     #[tokio::test]
     #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
     async fn database_upload_storage_write_holds_no_fence_or_transaction() {
@@ -306,15 +322,6 @@ mod tests {
         data::media::reserve_upload(&server, &media_id, &owner, UnixMillis(now.0 + 60_000))
             .await
             .unwrap();
-        let path = dir.path().join(storage::media_key("_", &media_id));
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(&path)
-                .status()
-                .unwrap()
-                .success()
-        );
         let metadata = NewDbMetadata {
             media_id: media_id.clone(),
             origin_server: server.clone(),
@@ -327,97 +334,83 @@ mod tests {
             created_by: Some(owner.clone()),
             created_at: now,
         };
-        let publisher = {
-            let operator = operator.clone();
-            tokio::spawn(async move {
-                publish_with_operator(&operator, "_", metadata, b"payload", now).await
-            })
-        };
-        // Wait until the claim is taken, i.e. the publisher is in its storage write.
-        let mut conn = data::connect();
-        for _ in 0..200 {
-            #[derive(diesel::QueryableByName)]
-            struct Claim {
-                #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
-                publishing_token: Option<String>,
-            }
-            let claim: Claim = diesel::sql_query(
-                "SELECT publishing_token FROM media_upload_reservations WHERE origin_server=$1 AND media_id=$2",
-            )
-            .bind::<diesel::sql_types::Text, _>(server.as_str())
-            .bind::<diesel::sql_types::Text, _>(&media_id)
-            .get_result(&mut conn)
-            .await
-            .unwrap();
-            if claim.publishing_token.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!publisher.is_finished(), "the FIFO should stall the write");
-        assert_eq!(
-            granted_fence_locks(&server, &media_id).await,
-            0,
-            "the media fence is held during the storage write"
-        );
-        // The fence is free in this process too.
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            crate::media::coordination::with_lock(&server, &media_id, async |_conn| Ok(())),
-        )
-        .await
-        .expect("the media fence is held during the storage write")
-        .unwrap();
-        // Release the stall. The Fs backend writes positionally, which a FIFO
-        // rejects, so this attempt may fail; either way its claim must end.
-        let fifo = path.clone();
-        tokio::task::spawn_blocking(move || std::fs::read(fifo).unwrap())
-            .await
-            .unwrap();
-        let first = publisher.await.unwrap();
-        let published = data::media::get_metadata(&server, &media_id).await.unwrap();
-        assert_eq!(first.is_ok(), published.is_some());
-        if first.is_err() {
-            // The failed attempt released its claim: a retry publishes at once.
-            std::fs::remove_file(&path).unwrap();
-            let metadata = NewDbMetadata {
-                media_id: media_id.clone(),
-                origin_server: server.clone(),
-                content_type: Some("text/plain".into()),
-                disposition_type: Some("inline".into()),
-                file_name: None,
-                file_extension: None,
-                file_size: 7,
-                file_hash: None,
-                created_by: Some(owner.clone()),
-                created_at: now,
-            };
+        let key = storage::media_key("_", &media_id);
+        let result = publish_with_write(&operator, "_", metadata.clone(), now, async {
+            assert_eq!(granted_fence_locks(&server, &media_id).await, 0);
             tokio::time::timeout(
-                Duration::from_secs(5),
-                publish_with_operator(&operator, "_", metadata, b"payload", now),
+                Duration::from_secs(2),
+                crate::media::coordination::delete_media(&operator, "_", &server, &media_id),
             )
             .await
-            .expect("a released claim must not make the retry wait")
-            .unwrap();
-            assert_eq!(
-                operator
-                    .read(&storage::media_key("_", &media_id))
-                    .await
-                    .unwrap()
-                    .to_vec(),
-                b"payload"
-            );
-        }
-        let saved = data::media::get_metadata(&server, &media_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(saved.file_size, 7);
+            .expect("a stalled write must not block a competing deletion")?;
+            operator.write(&key, b"payload".to_vec()).await?;
+            Ok(())
+        })
+        .await;
+        assert!(result.unwrap_err().is_not_found());
+        assert!(!operator.exists(&key).await.unwrap());
         assert!(
-            check_upload_reservation(&server, &media_id, &owner, now)
+            data::media::get_metadata(&server, &media_id)
                 .await
-                .is_err()
+                .unwrap()
+                .is_none()
+        );
+
+        // A late write can also fail to clean up. Leave no reservation or
+        // metadata for the retry to rely on, just the durable deletion marker.
+        let media_id = format!("late-cleanup-{}", uuid::Uuid::new_v4().simple());
+        let key = storage::media_key("_", &media_id);
+        let blocker = format!("{key}/blocker");
+        data::media::reserve_upload(&server, &media_id, &owner, UnixMillis(now.0 + 60_000))
+            .await
+            .unwrap();
+        let metadata = NewDbMetadata {
+            media_id: media_id.clone(),
+            ..metadata
+        };
+        let result = publish_with_write(&operator, "_", metadata, now, async {
+            crate::media::coordination::delete_media(&operator, "_", &server, &media_id).await?;
+            // A nonempty directory at the key makes the filesystem DELETE fail.
+            operator.write(&blocker, b"block".to_vec()).await?;
+            Ok(())
+        })
+        .await;
+        assert!(!result.unwrap_err().is_not_found());
+        assert!(
+            data::media::upload_reservation(&mut data::connect(), &server, &media_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            data::media::deletion_pending(&mut data::connect(), &server, &media_id)
+                .await
+                .unwrap()
+        );
+        assert!(
+            data::media::has_deletion_target(&server, &media_id)
+                .await
+                .unwrap()
+        );
+        operator
+            .delete_with(&format!("{key}/"))
+            .recursive(true)
+            .await
+            .unwrap();
+        operator.write(&key, b"late".to_vec()).await.unwrap();
+        crate::media::coordination::delete_media(&operator, "_", &server, &media_id)
+            .await
+            .unwrap();
+        assert!(!operator.exists(&key).await.unwrap());
+        assert!(
+            !data::media::has_deletion_target(&server, &media_id)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !data::media::deletion_pending(&mut data::connect(), &server, &media_id)
+                .await
+                .unwrap()
         );
     }
 }
