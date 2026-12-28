@@ -338,6 +338,16 @@ async fn filtered_batch() {
             .limited,
         "gap escaped the captured window"
     );
+    // The newest point is only a candidate. If the event is ineligible, the
+    // previous accepted frame and its own publication position must survive.
+    let latest = data::curr_sn().await.unwrap();
+    assert!(captured_sync_frames(&rooms, latest).await.unwrap()[&first_room].sn > until);
+    diesel::sql_query("UPDATE events SET soft_failed = true WHERE id = $1")
+        .bind::<diesel::sql_types::Text, _>(published["event_id"].as_str().unwrap())
+        .execute(&mut data::db())
+        .await
+        .unwrap();
+    assert_eq!(captured_sync_frames(&rooms, latest).await.unwrap(), batched);
     // Failed storage must not turn an incomplete frame set into a successful sync.
     diesel::sql_query("ALTER TABLE event_points RENAME TO review_missing_frame_points")
         .execute(&mut data::db())
@@ -1084,6 +1094,17 @@ async fn receipt_publication_fence(user: &UserId, room: &RoomId, event: &str) {
             }
         }).await.expect("sync cursor must wait for receipt publication");
         assert!(!snapshot.is_finished());
+        // A receipt stall must not stop unrelated presence writers. A
+        // snapshot that retained its earlier shared lock would block this.
+        let writable = diesel::select(
+            diesel::dsl::sql::<diesel::sql_types::Bool>("pg_try_advisory_xact_lock(")
+                .bind::<BigInt, _>(data::stream_lock::PRESENCE_STREAM_LOCK)
+                .sql(")"),
+        )
+        .get_result::<bool>(&mut data::db())
+        .await
+        .unwrap();
+        assert!(writable, "blocked snapshot held the presence lock");
         release_tx.send(()).unwrap();
         assert_eq!(writer.await.unwrap().is_err(), rollback);
         let cursor = snapshot.await.unwrap();

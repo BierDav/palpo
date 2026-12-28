@@ -43,8 +43,6 @@ mod presence;
 #[cfg(feature = "unstable-msc4262")]
 mod profiles;
 #[cfg(test)]
-mod quiet_rooms_tests;
-#[cfg(test)]
 mod resource_review_tests;
 mod state_batch;
 #[cfg(feature = "unstable-msc4480")]

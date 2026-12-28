@@ -223,7 +223,7 @@ impl Writer for AppError {
             Self::Matrix(e) => e,
             Self::State(e) => {
                 if let StateError::Forbidden(msg) = e {
-                    tracing::error!(error = ?msg, "forbidden error");
+                    tracing::debug!(error = ?msg, "event rejected by room authorization");
                     MatrixError::forbidden(msg, None)
                 } else if let StateError::AuthEvent(msg) = e {
                     tracing::error!(error = ?msg, "forbidden error");
@@ -274,6 +274,10 @@ impl Writer for AppError {
                     e
                 }
             },
+            Self::Pool(e) => {
+                crate::data::DataError::Pool(e).write(req, depot, res).await;
+                return;
+            }
             Self::Data(e) => {
                 e.write(req, depot, res).await;
                 return;
@@ -293,7 +297,6 @@ impl Writer for AppError {
                     e,
                     Self::Reqwest(_)
                         | Self::ReqwestMiddleware(_)
-                        | Self::Pool(_)
                         | Self::Send(_)
                         | Self::OpenDal(_)
                 );
@@ -301,7 +304,7 @@ impl Writer for AppError {
                 let mut matrix = MatrixError::unknown(message);
                 if is_upstream {
                     // Failures talking to an upstream (federation peer, object store,
-                    // db pool) are gateway errors, not malformed client requests.
+                    // etc.) are gateway errors, not malformed client requests.
                     matrix.status_code = Some(StatusCode::BAD_GATEWAY);
                 }
                 matrix
