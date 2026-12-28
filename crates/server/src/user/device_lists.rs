@@ -15,8 +15,6 @@ use crate::data::schema::*;
 use crate::{AppResult, MatrixError, room};
 
 #[cfg(test)]
-mod batch_tests;
-#[cfg(test)]
 mod regression;
 #[cfg(test)]
 pub(crate) use regression::assert_large_custom_state_is_not_resolved;

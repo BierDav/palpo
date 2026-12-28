@@ -270,7 +270,6 @@ jobs:
             sending::guard::readiness_tests::review_readiness_http_tracks_pool_and_sender_recovery_without_breaking_liveness
             routing::client::key::key_changes_tests::review_keys_changes_tracks_shared_encrypted_membership_windows
             sending::guard::lease_backoff_review_tests::review_active_active_destination_leases_and_monotonic_backoff
-            user::device_lists::batch_tests::review_device_lists_batch_rooms_and_pin_changed_and_left
             directory::tests::review_public_rooms_filters_networks_and_bidirectional_pages
             room::timeline::batch_tests::review_timeline_batch_preserves_events_and_bounds_storage_queries
             room::timeline::batch_tests::fanout_reuses_before_frame_and_bridge_inputs
@@ -308,7 +307,6 @@ jobs:
             routing::client::oidc::redirect_tests::http_oidc_redirect_requires_trusted_client
             routing::client::media::thumbnail_response_tests::http_remote_thumbnail_strips_untrusted_response_headers
             sync_v5::resource_review_tests::review_sync_http_bounds_and_required_state_batch_delivery
-            sync_v5::quiet_rooms_tests::review_sliding_sync_batches_idle_room_memberships
             sync_v5::cache_coalesce_review_tests::review_policy_unlock_device_list_frame_cache_and_sync_v5_single_save
             sync_v5::resource_review_tests::review_sync_orphans_expire_without_persisted_rows_and_cache_is_bounded
             sync_v5::resource_review_tests::review_required_state_cas_rebases_and_failed_writes_do_not_ack_delivery

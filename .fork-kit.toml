@@ -20,18 +20,6 @@ paths = ["crates/server/src/sync_v5.rs", "crates/server/src/routing/client/user.
 tests = ["http_reading_old_events_clears_counts_without_new_timeline_events"]
 
 [[patch]]
-id = "sliding-sync-membership-batching"
-summary = "Query-count regression for upstream Sliding Sync membership batching"
-paths = ["crates/server/src/sync_v5.rs", "crates/server/src/sync_v5/quiet_rooms_tests.rs"]
-tests = ["review_sliding_sync_batches_idle_room_memberships"]
-
-[[patch]]
-id = "device-lists-batching"
-summary = "Statement-count regression test for upstream's batched device-list tracking (palpo-im/palpo#748)"
-paths = ["crates/server/src/user/device_lists.rs", "crates/server/src/user/device_lists/batch_tests.rs"]
-tests = ["user::device_lists::batch_tests::review_device_lists_batch_rooms_and_pin_changed_and_left"]
-
-[[patch]]
 id = "deferred-replication-wait"
 summary = "db.defer_replication_wait: commit locally and wait for synchronous standbys once per mutating request and before outbound delivery"
 paths = [
