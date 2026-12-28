@@ -70,11 +70,16 @@ upstream = "https://github.com/palpo-im/palpo/pull/897"
 summary = "Pace reconnects and return retryable errors for unavailable database pools"
 paths = [
   "crates/data/src/pool.rs",
+  "crates/data/src/pool/tests.rs",
   "crates/data/src/error.rs",
   "crates/server/src/error.rs",
   "crates/server/src/hoops/auth.rs",
 ]
-tests = ["a_brief_outage_retries_creation_and_resets_the_gate", "pool_wait_timeout_returns_retryable_service_unavailable"]
+tests = [
+  "a_brief_outage_retries_creation_and_resets_the_gate",
+  "connection_recovery_keeps_retry_state_out_of_checkout_futures",
+  "pool_wait_timeout_returns_retryable_service_unavailable",
+]
 
 [[patch]]
 id = "create-room-admission"
