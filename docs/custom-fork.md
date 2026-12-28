@@ -286,3 +286,51 @@ pending deletions and reserved uploads. Fresh databases run both migrations.
 Use one writer and follow [the coordinated upgrade](UPGRADING.md) including
 the outstanding work checks. Old binaries cannot insert the new deletion
 markers. Roll forward if a deployment fails after migration.
+
+## 2026-12-28 performance and reliability review
+
+The deployed 0.7.0-custom.5 already includes upstream main at `809dbdbd`.
+The fork no longer carries separate batching test modules for Sliding Sync
+membership (#872) and device lists (#748). Upstream exercises the membership
+query count and checks device-list cache reads and membership changes.
+The zero-limit unread-count regression still checks a separate case where
+the per-room cursor trails the acknowledged position.
+
+### Sync performance
+
+The two largest consumers of total PostgreSQL execution time in
+`pg_stat_statements` were Classic Sync frame capture and long-poll snapshots.
+A read-only comparison used one repeatable-read transaction, checked both
+directions with `EXCEPT ALL` and timed three executions per variant with
+`EXPLAIN (ANALYZE, BUFFERS, TIMING OFF)`. Both result sets matched.
+
+| Query | Previous median | New median | Shared buffer hits per execution |
+| --- | ---: | ---: | ---: |
+| Classic Sync, 256 rooms | 296.5 ms | 2.7 ms | 15,502 → 2,048 |
+| Watch snapshot, 1,747 rooms | 946.0 ms | 225.7 ms | 68,642–68,714 → 28,305 |
+
+These numbers measure the SQL on one busy server. Client latency also
+includes the rest of the request. Classic Sync checks the newest point
+before joining its event and falls back to the full accepted-event query
+when needed. The watcher takes the maximum of individual room tips,
+including peeked rooms. Both use the existing publication index.
+
+### Operational changes
+
+- During database outages each pool serializes reconnect probes within
+  its configured creation timeout. Checkout failures return HTTP 503 with
+  a retry delay. Palpo never retries a caller's SQL through this path.
+- A burst of room creation can exhaust coordination connections partway
+  through writing initial state. A process-local semaphore limits concurrent
+  creations to one fewer than the coordination pool size, with a minimum
+  of one. Admission times out before creating a room and returns HTTP 429.
+- The reversible `2026-12-28-000001` migration retains the signature of
+  `palpo_locked_stream_sn`. On contention it releases earlier locks, waits
+  for the busy stream alone and retakes the complete set in order. After
+  three contested attempts it uses the original blocking implementation.
+  The statement timeout still applies to the whole call.
+- Uninvited local joins to invite-only or knock rooms return the normal
+  HTTP 403 before constructing the event. An invite is still required.
+- If a notary's server-wide lookup misses an HTTP signing key, Palpo can
+  request that key explicitly. A missing, invalid or retired key cannot
+  authenticate the request.
