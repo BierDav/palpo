@@ -49,3 +49,60 @@ paths = [
   "crates/server/src/routing/client/media.rs",
   "crates/server/src/routing/federation/media.rs",
 ]
+
+[[patch]]
+id = "classic-sync-publication-tip"
+upstream = "https://github.com/palpo-im/palpo/pull/894"
+summary = "Limit each room to one candidate before joining the events table"
+paths = ["crates/server/src/sync_v3.rs", "crates/server/src/sync_v3/resource_review_tests.rs"]
+tests = ["review_sync_batches_frames_and_skips_empty_event_sections"]
+
+[[patch]]
+id = "watch-room-tips"
+upstream = "https://github.com/palpo-im/palpo/pull/895"
+summary = "Read the newest publication per watched room in long-poll snapshots"
+paths = ["crates/server/src/watcher.rs"]
+tests = ["database_watch_snapshot_covers_streams_without_unrelated_wakeups"]
+
+[[patch]]
+id = "pool-recovery"
+upstream = "https://github.com/palpo-im/palpo/pull/897"
+summary = "Pace reconnects and return retryable errors for unavailable database pools"
+paths = [
+  "crates/data/src/pool.rs",
+  "crates/data/src/error.rs",
+  "crates/server/src/error.rs",
+  "crates/server/src/hoops/auth.rs",
+]
+tests = ["a_brief_outage_retries_creation_and_resets_the_gate", "pool_wait_timeout_returns_retryable_service_unavailable"]
+
+[[patch]]
+id = "create-room-admission"
+upstream = "https://github.com/palpo-im/palpo/pull/900"
+summary = "Bound concurrent initial state writes before creating a room"
+paths = ["crates/server/src/routing/client/room.rs"]
+tests = ["concurrent_room_creation_leaves_append_capacity_and_recovers"]
+
+[[patch]]
+id = "snapshot-lock-contention"
+upstream = "https://github.com/palpo-im/palpo/pull/896"
+summary = "Release earlier stream locks while a sync snapshot waits on a busy stream"
+paths = [
+  "crates/data/migrations/2026-12-28-000001_stream_snapshot_contention/**",
+  "crates/server/src/sync_v3/resource_review_tests.rs",
+]
+tests = ["review_filtered_sync_skips_inert_rooms_without_losing_sticky_or_read_updates"]
+
+[[patch]]
+id = "invite-only-local-joins"
+upstream = "https://github.com/palpo-im/palpo/pull/898"
+summary = "Reject missing local invitations before building a membership event"
+paths = ["crates/server/src/membership/join.rs", "crates/server/src/error.rs", "crates/server/src/sync_v3.rs"]
+tests = ["database_classic_invite_join_at_returned_timeline_boundary"]
+
+[[patch]]
+id = "notary-key-id-lookup"
+upstream = "https://github.com/palpo-im/palpo/pull/899"
+summary = "Request a specific missing HTTP signing key from configured notaries"
+paths = ["crates/server/src/server_key.rs", "crates/server/src/server_key/notary_tests.rs"]
+tests = ["review_notary_routes_verify_attestations_and_separate_request_from_event_keys"]
