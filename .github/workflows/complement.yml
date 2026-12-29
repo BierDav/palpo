@@ -20,6 +20,9 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
     paths:
+      - 'AGENTS.md'
+      - 'docs/skill/**'
+      - '.fork-kit.toml'
       - '**.rs'
       - '**.sh'
       - 'tests/mixed_federation*.py'
