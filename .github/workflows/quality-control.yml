@@ -12,6 +12,9 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
     paths:
+      - 'AGENTS.md'
+      - 'docs/skill/**'
+      - '.fork-kit.toml'
       - '**.rs'                 # only execute on changes to go files
       - '**/Cargo.toml'         # or dependency updates
       - 'Cargo.lock'            # or lockfile updates

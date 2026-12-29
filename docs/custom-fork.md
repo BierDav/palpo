@@ -34,9 +34,10 @@ request into `patched` open for it.
   PR cannot merge until the label is removed; the next fork-kit run turns
   auto-merge back on for a sync PR. It holds that PR only, not releases.
 
-`quality-control.yml` and `complement.yml` run only when a PR touches Rust,
-Cargo or test files. An upstream change touching none of those leaves the sync
-PR waiting until the next upstream change that does.
+Both `quality-control.yml` and `complement.yml` run for agent guides and
+the fork ledger as well as Rust, Cargo and test changes. If a sync PR
+misses a required workflow's path filters, it waits until a matching
+upstream change arrives.
 
 On 2026-11-16 the fork moved to upstream
 `a7b0f48bf8d2ec140dd408266b9657df9f13525c`.

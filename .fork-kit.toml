@@ -111,3 +111,9 @@ upstream = "https://github.com/palpo-im/palpo/pull/899"
 summary = "Request a specific missing HTTP signing key from configured notaries"
 paths = ["crates/server/src/server_key.rs", "crates/server/src/server_key/notary_tests.rs"]
 tests = ["review_notary_routes_verify_attestations_and_separate_request_from_event_keys"]
+
+
+[[patch]]
+id = "agent-guide"
+summary = "Route contributors to the fork's rules and task guides"
+paths = ["AGENTS.md", "docs/skill/**"]
